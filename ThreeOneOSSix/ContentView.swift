@@ -550,10 +550,10 @@ private struct DevWillTechGlassSurface<S: Shape>: ViewModifier {
     let fallback: Color
 
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.background { shape.fill(.clear).glassEffect(.regular, in: shape) }
-        } else {
-            content.background(shape.fill(fallback))
+        content.background {
+            shape.fill(fallback)
+                .overlay { shape.fill(.ultraThinMaterial) }
+                .overlay { shape.stroke(.white.opacity(0.12), lineWidth: 1) }
         }
     }
 }
