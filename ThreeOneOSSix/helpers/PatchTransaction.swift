@@ -5,18 +5,25 @@ import Foundation
 func freeFireDataContainer() -> URL? {
     let ids = ["com.dts.freefireth", "com.dts.freefiremax"]
     guard let cls = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
-          cls.responds(to: NSSelectorFromString("defaultWorkspace")),
-          let ws = cls.perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as AnyObject
+          cls.responds(to: NSSelectorFromString("defaultWorkspace"))
     else { return nil }
+
+    let wsUnmanaged = cls.perform(NSSelectorFromString("defaultWorkspace"))
+    let ws = wsUnmanaged?.takeUnretainedValue() as AnyObject
 
     for id in ids {
         let sel = NSSelectorFromString("applicationProxyForIdentifier:")
-        guard ws.responds(to: sel),
-              let proxy = ws.perform(sel, with: id)?.takeUnretainedValue() as AnyObject,
-              proxy.responds(to: NSSelectorFromString("dataContainerURL")),
-              let url = proxy.perform(NSSelectorFromString("dataContainerURL"))?.takeUnretainedValue() as? URL
-        else { continue }
-        return url
+        guard ws.responds(to: sel) else { continue }
+
+        let proxyUnmanaged = ws.perform(sel, with: id)
+        let proxy = proxyUnmanaged?.takeUnretainedValue() as AnyObject
+
+        guard proxy.responds(to: NSSelectorFromString("dataContainerURL")) else { continue }
+
+        let urlUnmanaged = proxy.perform(NSSelectorFromString("dataContainerURL"))
+        if let url = urlUnmanaged?.takeUnretainedValue() as? URL {
+            return url
+        }
     }
     return nil
 }
