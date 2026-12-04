@@ -2,8 +2,11 @@ import SwiftUI
 import UIKit
 import ImageIO
 import AVKit
+import AVFoundation
 import WebKit
 import CryptoKit
+import SceneKit
+import PhotosUI
 import UniformTypeIdentifiers
 
 // `fontDesign` was introduced in iOS 16.1. Keep the project’s iOS 16.0
@@ -36,14 +39,16 @@ private struct ClockEntryView: UIViewControllerRepresentable {
 
 private struct PatchPreview: View {
     let url: URL?
+    let modelURL: URL?
     let fallbackSymbol: String
     let tint: Color
     let isAnimating: Bool
     let size: CGFloat
     @State private var rotation = 0.0
 
-    init(url: URL?, fallbackSymbol: String, tint: Color, isAnimating: Bool, size: CGFloat) {
+    init(url: URL?, modelURL: URL? = nil, fallbackSymbol: String, tint: Color, isAnimating: Bool, size: CGFloat) {
         self.url = url
+        self.modelURL = modelURL
         self.fallbackSymbol = fallbackSymbol
         self.tint = tint
         self.isAnimating = isAnimating
@@ -54,6 +59,8 @@ private struct PatchPreview: View {
         Group {
             if let url {
                 RemoteMediaImage(url: url, fallbackSymbol: fallbackSymbol, tint: tint)
+            } else if let modelURL {
+                RemoteUSDZPreview(url: modelURL, tint: tint)
             } else {
                 placeholder
             }
@@ -79,6 +86,200 @@ private struct PatchPreview: View {
             .foregroundStyle(tint)
         .frame(width: size, height: size)
         .background(tint.opacity(0.08))
+    }
+}
+
+private struct RemoteUSDZPreview: View {
+    let url: URL
+    let tint: Color
+    @State private var scene: SCNScene?
+
+    var body: some View {
+        Group {
+            if let scene {
+                SceneKitUSDZPreview(scene: scene)
+            } else {
+                Image(systemName: "cube.transparent")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(tint)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(tint.opacity(0.08))
+            }
+        }
+        .task(id: url) {
+            scene = nil
+            guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+                  let (temporaryURL, response) = try? await URLSession.shared.download(from: url),
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let byteCount = (try? FileManager.default.attributesOfItem(atPath: temporaryURL.path)[.size]) as? NSNumber,
+                  byteCount.intValue <= 24 * 1_024 * 1_024,
+                  let handle = try? FileHandle(forReadingFrom: temporaryURL),
+                  let header = try? handle.read(upToCount: 4),
+                  header == Data([0x50, 0x4B, 0x03, 0x04]) else { return }
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("tropa-preview-\(UUID().uuidString).usdz")
+            do {
+                try FileManager.default.moveItem(at: temporaryURL, to: destination)
+                guard !Task.isCancelled else { try? FileManager.default.removeItem(at: destination); return }
+                scene = try SCNScene(url: destination, options: [.checkConsistency: true])
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+            }
+        }
+    }
+}
+
+private struct SceneKitUSDZPreview: UIViewRepresentable {
+    let scene: SCNScene
+
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.autoenablesDefaultLighting = true
+        view.allowsCameraControl = false
+        view.antialiasingMode = .multisampling4X
+        configure(scene)
+        view.scene = scene
+        return view
+    }
+
+    func updateUIView(_ view: SCNView, context: Context) {
+        if view.scene !== scene {
+            configure(scene)
+            view.scene = scene
+        }
+    }
+
+    private func configure(_ scene: SCNScene) {
+        let root = scene.rootNode
+        let bounds = root.boundingBox
+        let center = SCNVector3(
+            (bounds.min.x + bounds.max.x) * 0.5,
+            (bounds.min.y + bounds.max.y) * 0.5,
+            (bounds.min.z + bounds.max.z) * 0.5
+        )
+        root.position = SCNVector3(-center.x, -center.y, -center.z)
+        let radius = max(abs(bounds.max.x - bounds.min.x), max(abs(bounds.max.y - bounds.min.y), abs(bounds.max.z - bounds.min.z)))
+        let cameraNode = SCNNode()
+        let camera = SCNCamera()
+        camera.zNear = 0.001
+        cameraNode.camera = camera
+        cameraNode.position = SCNVector3(0, 0, max(radius * 2.8, 0.35))
+        root.addChildNode(cameraNode)
+        if root.action(forKey: "tropa-master-preview-spin") == nil {
+            let spin = SCNAction.rotateBy(x: 0, y: .pi * 2, z: 0, duration: 12)
+            root.runAction(.repeatForever(spin), forKey: "tropa-master-preview-spin")
+        }
+    }
+}
+
+@MainActor
+private final class OpeningAudioPlayback: ObservableObject {
+    private var player: AVQueuePlayer?
+    private var looper: AVPlayerLooper?
+    private var activeRemoteURL: URL?
+    private var loadTask: Task<Void, Never>?
+
+    func play(_ remoteURL: URL?) {
+        guard let remoteURL,
+              remoteURL.scheme?.lowercased() == "https",
+              remoteURL.user == nil,
+              remoteURL.password == nil else {
+            stop()
+            return
+        }
+        if activeRemoteURL == remoteURL, let player {
+            player.play()
+            return
+        }
+        loadTask?.cancel()
+        stop(clearURL: false)
+        activeRemoteURL = remoteURL
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let localURL = try await self.downloadAudio(remoteURL)
+                guard !Task.isCancelled, self.activeRemoteURL == remoteURL else { return }
+                let audioSession = AVAudioSession.sharedInstance()
+                try audioSession.setCategory(.playback, mode: .default, options: [])
+                try audioSession.setActive(true)
+                let queue = AVQueuePlayer()
+                queue.isMuted = false
+                queue.volume = 1
+                let item = AVPlayerItem(url: localURL)
+                self.looper = AVPlayerLooper(player: queue, templateItem: item)
+                self.player = queue
+                queue.play()
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.activeRemoteURL = nil
+            }
+        }
+    }
+
+    func pause() { player?.pause() }
+
+    func stop() { stop(clearURL: true) }
+
+    private func stop(clearURL: Bool) {
+        loadTask?.cancel()
+        loadTask = nil
+        player?.pause()
+        player?.removeAllItems()
+        player = nil
+        looper = nil
+        if clearURL { activeRemoteURL = nil }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func downloadAudio(_ remoteURL: URL) async throws -> URL {
+        var request = URLRequest(url: remoteURL, timeoutInterval: 45)
+        request.setValue("audio/*,video/mp4,application/octet-stream;q=0.8", forHTTPHeaderField: "Accept")
+        let cacheDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("TropaMaster/OpeningAudio", isDirectory: true)
+        try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        let key = SHA256.hash(data: Data(remoteURL.absoluteString.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        do {
+            let (temporaryURL, response) = try await URLSession.shared.download(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            let mime = (response.mimeType ?? "").lowercased()
+            let ext = Self.audioExtension(url: remoteURL, mime: mime)
+            guard let ext else { throw URLError(.cannotDecodeContentData) }
+            let attributes = try FileManager.default.attributesOfItem(atPath: temporaryURL.path)
+            guard let bytes = (attributes[.size] as? NSNumber)?.intValue,
+                  bytes > 0, bytes <= 16 * 1_024 * 1_024 else { throw URLError(.dataLengthExceedsMaximum) }
+            let destination = cacheDirectory.appendingPathComponent("\(key).\(ext)")
+            for oldFile in (try? FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)) ?? []
+            where oldFile.lastPathComponent.hasPrefix(key + ".") {
+                try? FileManager.default.removeItem(at: oldFile)
+            }
+            try FileManager.default.moveItem(at: temporaryURL, to: destination)
+            return destination
+        } catch {
+            let cached = try? FileManager.default.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(key + ".") })
+            if let cached, FileManager.default.fileExists(atPath: cached.path) { return cached }
+            throw error
+        }
+    }
+
+    private static func audioExtension(url: URL, mime: String) -> String? {
+        let allowed = Set(["mp3", "m4a", "mp4", "aac", "wav", "wave"])
+        let pathExtension = url.pathExtension.lowercased()
+        if allowed.contains(pathExtension) { return pathExtension == "wave" ? "wav" : pathExtension }
+        switch mime {
+        case "audio/mpeg", "audio/mp3", "audio/x-mp3": return "mp3"
+        case "audio/mp4", "audio/x-m4a", "audio/m4a": return "m4a"
+        case "video/mp4", "application/mp4": return "mp4"
+        case "audio/aac", "audio/aacp": return "aac"
+        case "audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave": return "wav"
+        default: return nil
+        }
     }
 }
 
@@ -350,7 +551,7 @@ private struct RemoteGIFBanner: View {
     }
 }
 
-private enum StoreVisualMediaRole: String, Equatable {
+private enum StoreVisualMediaRole: String, Equatable, Sendable {
     case banner
     case icon
 }
@@ -397,6 +598,11 @@ private enum StoreVisualMedia {
         defer { if hasScope { sourceURL.stopAccessingSecurityScopedResource() } }
 
         let data = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
+        return try importData(data, fileExtension: sourceURL.pathExtension, for: role)
+    }
+
+    @discardableResult
+    static func importData(_ data: Data, fileExtension sourceExtension: String, for role: StoreVisualMediaRole) throws -> URL {
         guard data.count <= maximumFileBytes else { throw StoreVisualMediaError.fileTooLarge }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             throw StoreVisualMediaError.invalidImage
@@ -431,7 +637,7 @@ private enum StoreVisualMedia {
             }
         }
 
-        let ext = sourceURL.pathExtension.lowercased()
+        let ext = sourceExtension.lowercased()
         let allowedExtensions: Set<String> = ["gif", "png", "jpg", "jpeg", "heic", "heif", "webp", "tif", "tiff"]
         let fileExtension = allowedExtensions.contains(ext) ? ext : (isGIF ? "gif" : "img")
         let directory = mediaDirectory
@@ -515,6 +721,11 @@ private enum StoreAccentTone: String, CaseIterable, Identifiable {
     case violet
     case green
     case cyan
+    case orange
+    case rose
+    case teal
+    case ice
+    case silver
 
     var id: String { rawValue }
     var title: String {
@@ -525,6 +736,11 @@ private enum StoreAccentTone: String, CaseIterable, Identifiable {
         case .violet: return "Violeta"
         case .green: return "Verde"
         case .cyan: return "Ciano"
+        case .orange: return "Laranja"
+        case .rose: return "Rosa"
+        case .teal: return "Turquesa"
+        case .ice: return "Gelo"
+        case .silver: return "Prata"
         }
     }
     var color: Color {
@@ -535,7 +751,34 @@ private enum StoreAccentTone: String, CaseIterable, Identifiable {
         case .violet: return Color(red: 0.64, green: 0.39, blue: 0.96)
         case .green: return Color(red: 0.20, green: 0.74, blue: 0.47)
         case .cyan: return Color(red: 0.16, green: 0.72, blue: 0.82)
+        case .orange: return Color(red: 1.00, green: 0.42, blue: 0.12)
+        case .rose: return Color(red: 0.93, green: 0.31, blue: 0.55)
+        case .teal: return Color(red: 0.08, green: 0.64, blue: 0.57)
+        case .ice: return Color(red: 0.52, green: 0.82, blue: 1.00)
+        case .silver: return Color(red: 0.73, green: 0.78, blue: 0.86)
         }
+    }
+}
+
+private enum StoreCloudScale: String, CaseIterable, Identifiable {
+    case small, medium, large
+    var id: String { rawValue }
+    var title: String {
+        switch self { case .small: return "Pequena"; case .medium: return "Média"; case .large: return "Grande" }
+    }
+    var multiplier: CGFloat {
+        switch self { case .small: return 0.62; case .medium: return 1.0; case .large: return 1.42 }
+    }
+}
+
+private enum StoreCloudStyle: String, CaseIterable, Identifiable {
+    case nebula, aurora, ember
+    var id: String { rawValue }
+    var title: String {
+        switch self { case .nebula: return "Nebulosa"; case .aurora: return "Aurora"; case .ember: return "Brasa" }
+    }
+    var symbol: String {
+        switch self { case .nebula: return "sparkles"; case .aurora: return "sun.horizon.fill"; case .ember: return "flame.fill" }
     }
 }
 
@@ -580,7 +823,7 @@ private enum StoreTab: String, CaseIterable, Identifiable {
         case .tutorial: return "Orientações de uso e avisos importantes."
         case .mira: return "Ative e restaure módulos com confirmação real."
         case .visual: return "Personalize seus módulos visuais."
-        case .info: return "Acesso, dispositivo e estado da sessão."
+        case .info: return "Licenças e ajustes do app."
         }
     }
 }
@@ -606,9 +849,16 @@ private extension View {
 
 struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var remoteIntegration = RemoteIntegration.shared
     @AppStorage("devwilltech.appAppearance") private var appearanceMode = "dark"
     @AppStorage("devwilltech.visualAccentTone") private var visualAccentToneID = StoreAccentTone.gold.rawValue
+    @AppStorage("devwilltech.openingSoundEnabled") private var openingSoundEnabled = true
+    @AppStorage("devwilltech.cloudsEnabled") private var cloudsEnabled = true
+    @AppStorage("devwilltech.customVisualMediaEnabled") private var customVisualMediaEnabled = true
+    @AppStorage("devwilltech.cloudScale") private var cloudScaleID = StoreCloudScale.medium.rawValue
+    @AppStorage("devwilltech.cloudStyle") private var cloudStyleID = StoreCloudStyle.nebula.rawValue
+    @StateObject private var openingAudioPlayback = OpeningAudioPlayback()
 
     @State private var selectedTab: StoreTab = .tutorial
     @State private var activeSheet: StoreSheet?
@@ -618,7 +868,6 @@ struct ContentView: View {
     @State private var restorePatch: RemotePatch?
     @State private var restoreChangedPaths: [String] = []
     @State private var showRestoreConfirmation = false
-    @State private var showUnlinkConfirmation = false
     @State private var didOpenAccessFromClock = false
     @State private var miraSearchText = ""
     @State private var visualSearchText = ""
@@ -627,11 +876,23 @@ struct ContentView: View {
     @State private var showingVisualMediaImporter = false
     @State private var visualMediaImportRole: StoreVisualMediaRole = .banner
     @State private var visualMediaMessage: String?
+    @State private var bannerPhotoSelection: PhotosPickerItem?
+    @State private var iconPhotoSelection: PhotosPickerItem?
 
     private var selectedVisualAccentTone: StoreAccentTone {
         StoreAccentTone(rawValue: visualAccentToneID) ?? .gold
     }
     private var selectedVisualAccent: Color { selectedVisualAccentTone.color }
+    private var selectedCloudScale: StoreCloudScale { StoreCloudScale(rawValue: cloudScaleID) ?? .medium }
+    private var selectedCloudStyle: StoreCloudStyle { StoreCloudStyle(rawValue: cloudStyleID) ?? .nebula }
+    private var activeBannerURL: URL? {
+        guard customVisualMediaEnabled else { return nil }
+        return remoteIntegration.bannerGifURL ?? localBannerMediaURL
+    }
+    private var activeStoreIconURL: URL? {
+        guard customVisualMediaEnabled else { return nil }
+        return remoteIntegration.storeImageURL ?? localIconMediaURL
+    }
 
     var body: some View {
         ZStack {
@@ -680,8 +941,8 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .transition(.opacity)
             }
-            if didOpenAccessFromClock {
-                FallingGoldenClouds(tint: selectedVisualAccent)
+            if didOpenAccessFromClock && cloudsEnabled {
+                FallingGoldenClouds(tint: selectedVisualAccent, scale: selectedCloudScale.multiplier, style: selectedCloudStyle)
                     .allowsHitTesting(false)
                     .ignoresSafeArea()
                     .zIndex(30)
@@ -701,6 +962,36 @@ struct ContentView: View {
             withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
                 selectedTab = .mira
             }
+        }
+        .onChange(of: didOpenAccessFromClock) { isOpen in
+            if isOpen {
+                Task { await remoteIntegration.refreshStoreContentFromSite() }
+                if openingSoundEnabled { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
+            } else {
+                openingAudioPlayback.stop()
+            }
+        }
+        .onChange(of: openingSoundEnabled) { enabled in
+            if enabled && didOpenAccessFromClock { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
+            else if !enabled { openingAudioPlayback.stop() }
+        }
+        .onChange(of: remoteIntegration.openingAudioURL) { url in
+            if didOpenAccessFromClock && openingSoundEnabled { openingAudioPlayback.play(url) }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                if didOpenAccessFromClock && openingSoundEnabled { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
+            } else {
+                openingAudioPlayback.pause()
+            }
+        }
+        .onChange(of: bannerPhotoSelection) { item in
+            guard let item else { return }
+            Task { await importVisualPhoto(item, for: .banner) }
+        }
+        .onChange(of: iconPhotoSelection) { item in
+            guard let item else { return }
+            Task { await importVisualPhoto(item, for: .icon) }
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet.content {
@@ -724,7 +1015,7 @@ struct ContentView: View {
                             await remoteIntegration.activateOrValidate(key: remoteIntegration.licenseKey)
                             guard remoteIntegration.permissionDenialMessage(for: patch) == nil else {
                                 if remoteIntegration.errorMessage == nil {
-                                    remoteIntegration.errorMessage = "A Key informada não libera este módulo. Confira o plano e as permissões da chave."
+                                    remoteIntegration.errorMessage = remoteIntegration.permissionDenialMessage(for: patch)
                                 }
                                 return
                             }
@@ -737,6 +1028,7 @@ struct ContentView: View {
             case let .details(patch):
                 PatchDetailsSheet(
                     patch: patch,
+                    showsCustomMedia: customVisualMediaEnabled,
                     category: categoryName(patch),
                     statusTitle: statusTitle(for: patch),
                     statusColor: statusColor(for: patch),
@@ -781,15 +1073,6 @@ struct ContentView: View {
         } message: {
             Text(restoreChangedPaths.prefix(5).joined(separator: "\n") + (restoreChangedPaths.count > 5 ? "\n…" : "") + "\n\nAlguns arquivos mudaram depois da aplicação. Restaurar substituirá essas alterações pelos backups originais.")
         }
-        .alert("Desvincular dispositivo?", isPresented: $showUnlinkConfirmation) {
-            Button("Cancelar", role: .cancel) {}
-            Button("Desvincular", role: .destructive) {
-                Task { await remoteIntegration.unlink() }
-            }
-        } message: {
-            Text("Os tokens de ativação serão removidos deste aparelho. Os itens ativos continuarão disponíveis para desativação e restauração local; o servidor pode manter o vínculo da licença.")
-        }
-
     }
 
     private var accessGateKind: AccessGateKind? {
@@ -897,7 +1180,7 @@ struct ContentView: View {
     private var storeHeader: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 10) {
-                if let storeImageURL = remoteIntegration.storeImageURL ?? localIconMediaURL {
+                if let storeImageURL = activeStoreIconURL {
                     RemoteGIFBanner(
                         url: storeImageURL,
                         width: 40,
@@ -1007,7 +1290,7 @@ struct ContentView: View {
                 .disabled(remoteIntegration.isSyncing)
                 .accessibilityLabel(remoteIntegration.isSyncing ? "Sincronizando" : "Sincronizar agora")
             }
-            if let bannerURL = remoteIntegration.bannerGifURL ?? localBannerMediaURL {
+            if let bannerURL = activeBannerURL {
                 RemoteGIFBanner(url: bannerURL)
             }
             Text("PESQUISAR")
@@ -1113,6 +1396,7 @@ struct ContentView: View {
                     .foregroundStyle(DevWillTechPalette.soft)
             }
             visualAccentSelector
+            cloudControlSettings
             visualMediaSettings
             Text("PESQUISAR")
                 .font(.system(size: 9, weight: .bold, design: .rounded))
@@ -1198,41 +1482,134 @@ struct ContentView: View {
         .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(DevWillTechPalette.line, lineWidth: 1))
     }
 
+    private var cloudControlSettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("NUVENS DE FUNDO")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(1.6)
+                    .foregroundStyle(DevWillTechPalette.accentSecondary)
+                Spacer()
+                Text(selectedCloudStyle.title.uppercased())
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .foregroundStyle(selectedVisualAccent)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(StoreCloudStyle.allCases) { style in
+                        let selected = selectedCloudStyle == style
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { cloudStyleID = style.rawValue }
+                        } label: {
+                            Label(style.title, systemImage: style.symbol)
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .foregroundStyle(selected ? DevWillTechPalette.onAccent : DevWillTechPalette.soft)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(selected ? selectedVisualAccent : DevWillTechPalette.raised, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+            }
+            HStack {
+                Text("TAMANHO")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(1.2)
+                    .foregroundStyle(DevWillTechPalette.muted)
+                Spacer()
+                Text(selectedCloudScale.title.uppercased())
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .foregroundStyle(selectedVisualAccent)
+            }
+            HStack(spacing: 8) {
+                ForEach(StoreCloudScale.allCases) { scale in
+                    let selected = selectedCloudScale == scale
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { cloudScaleID = scale.rawValue }
+                    } label: {
+                        Text(scale.title)
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundStyle(selected ? DevWillTechPalette.onAccent : DevWillTechPalette.soft)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(selected ? selectedVisualAccent : DevWillTechPalette.raised, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(DevWillTechPalette.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(DevWillTechPalette.line, lineWidth: 1))
+    }
+
     private var visualMediaSettings: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("MÍDIA")
                 .font(.system(size: 9, weight: .bold, design: .rounded))
                 .tracking(1.8)
                 .foregroundStyle(DevWillTechPalette.accentSecondary)
-            Button {
-                visualMediaImportRole = .banner
-                showingVisualMediaImporter = true
-            } label: {
-                Label("Selecionar GIF do banner", systemImage: "photo.badge.plus")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            Text("GIF DO BANNER")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .tracking(1.2)
+                .foregroundStyle(DevWillTechPalette.muted)
+            HStack(spacing: 8) {
+                PhotosPicker(selection: $bannerPhotoSelection, matching: .images, preferredItemEncoding: .current) {
+                    Label("Galeria", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(selectedVisualAccent)
+                Button {
+                    visualMediaImportRole = .banner
+                    showingVisualMediaImporter = true
+                } label: {
+                    Label("Arquivos", systemImage: "folder").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(selectedVisualAccent)
             }
-            .buttonStyle(.plain)
-            Text(remoteIntegration.bannerGifURL != nil ? "GIF publicado pelo site em uso." : (localBannerMediaURL == nil ? "Usando banner padrão do servidor." : "GIF/imagem local selecionado para o banner."))
+            Text(!customVisualMediaEnabled ? "Mídias visuais desligadas." : (remoteIntegration.bannerGifURL != nil ? "GIF publicado pelo site em uso." : (localBannerMediaURL == nil ? "Usando banner padrão do servidor." : "GIF/imagem local selecionado para o banner.")))
                 .font(.system(size: 11, weight: .regular))
                 .foregroundStyle(DevWillTechPalette.muted)
+            if customVisualMediaEnabled, let bannerURL = activeBannerURL {
+                RemoteGIFBanner(url: bannerURL, height: 72, cornerRadius: 13)
+            }
 
-            Button {
-                visualMediaImportRole = .icon
-                showingVisualMediaImporter = true
-            } label: {
-                Label("Selecionar ícone", systemImage: "person.crop.square")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            Text("ÍCONE")
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .tracking(1.2)
+                .foregroundStyle(DevWillTechPalette.muted)
+            HStack(spacing: 8) {
+                PhotosPicker(selection: $iconPhotoSelection, matching: .images, preferredItemEncoding: .current) {
+                    Label("Galeria", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(selectedVisualAccent)
+                Button {
+                    visualMediaImportRole = .icon
+                    showingVisualMediaImporter = true
+                } label: {
+                    Label("Arquivos", systemImage: "folder").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(selectedVisualAccent)
             }
-            .buttonStyle(.plain)
-            Text(remoteIntegration.storeImageURL != nil ? "Ícone publicado pelo site em uso." : (localIconMediaURL == nil ? "Usando ícone padrão do servidor." : "Imagem local selecionada para o ícone."))
+            Text(!customVisualMediaEnabled ? "Ícone padrão de energia em uso." : (remoteIntegration.storeImageURL != nil ? "Ícone publicado pelo site em uso." : (localIconMediaURL == nil ? "Ícone padrão de energia em uso." : "Imagem local selecionada para o ícone.")))
                 .font(.system(size: 11, weight: .regular))
                 .foregroundStyle(DevWillTechPalette.muted)
+            if customVisualMediaEnabled, let iconURL = activeStoreIconURL {
+                RemoteGIFBanner(url: iconURL, width: 52, height: 52, cornerRadius: 14, accessibilityText: "Prévia do ícone selecionado")
+            }
 
             Button {
                 StoreVisualMedia.reset()
                 localBannerMediaURL = nil
                 localIconMediaURL = nil
-                visualMediaMessage = "Mídias locais removidas; os padrões do servidor voltaram a ser usados."
+                visualMediaMessage = "Mídias locais removidas; o padrão de energia voltou a ser usado."
             } label: {
                 Label("Restaurar padrão", systemImage: "arrow.counterclockwise")
             }
@@ -1275,6 +1652,27 @@ struct ContentView: View {
                 DispatchQueue.main.async { visualMediaMessage = message }
             }
         }
+    }
+
+    @MainActor
+    private func importVisualPhoto(_ item: PhotosPickerItem, for role: StoreVisualMediaRole) async {
+        visualMediaMessage = nil
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                throw StoreVisualMediaError.invalidImage
+            }
+            let fileExtension = item.supportedContentTypes.compactMap(\.preferredFilenameExtension).first ?? "img"
+            let savedURL = try await Task.detached(priority: .userInitiated) {
+                try StoreVisualMedia.importData(data, fileExtension: fileExtension, for: role)
+            }.value
+            if role == .banner { localBannerMediaURL = savedURL }
+            else { localIconMediaURL = savedURL }
+            visualMediaMessage = "Imagem salva e aplicada neste aparelho."
+        } catch {
+            visualMediaMessage = error.localizedDescription
+        }
+        if role == .banner { bannerPhotoSelection = nil }
+        else { iconPhotoSelection = nil }
     }
 
     private var skinPatches: [RemotePatch] {
@@ -1334,35 +1732,17 @@ struct ContentView: View {
     private var licenseInfo: some View {
         VStack(alignment: .leading, spacing: 15) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("SESSÃO E DISPOSITIVO")
+                Text("INFORMAÇÕES")
                     .font(.system(size: 9, weight: .bold, design: .rounded))
                     .tracking(2.2)
                     .foregroundStyle(DevWillTechPalette.accentSecondary)
-                Text("Tudo em um só lugar")
+                Text("Licenças e controles")
                     .font(.system(size: 20, weight: .bold, design: .rounded))
                     .foregroundStyle(DevWillTechPalette.white)
             }
             .padding(.bottom, 2)
 
-            infoCard(symbol: "checkmark.shield.fill", title: "LICENÇA E PLANO", subtitle: "Estado de acesso deste aparelho") {
-                infoRow(symbol: "checkmark.shield.fill", title: "Licença", value: remoteIntegration.licensed ? "Ativa neste aparelho" : "Aguardando validação")
-                infoDivider
-                infoRow(symbol: remoteIntegration.hasProAccess ? "crown.fill" : "person.fill", title: "Plano", value: remoteIntegration.licensed ? (remoteIntegration.hasProAccess ? "PRO" : "Básico") : "Aguardando validação")
-                infoDivider
-                infoRow(symbol: "key.fill", title: "Token", value: remoteIntegration.maskedLicenseKey)
-                infoDivider
-                infoRow(symbol: "calendar", title: "Expira em", value: formattedDate(remoteIntegration.licenseExpiresAt))
-                infoDivider
-                TimelineView(.periodic(from: .now, by: 1)) { timeline in
-                    infoRow(symbol: "timer", title: "Tempo restante", value: remainingLicenseTime(until: remoteIntegration.licenseExpiresAt, now: timeline.date), monospaced: true)
-                }
-                if let maxDevices = remoteIntegration.licenseMaxDevices {
-                    infoDivider
-                    infoRow(symbol: "iphone.gen3", title: "Limite de aparelhos", value: "\(maxDevices) \(maxDevices == 1 ? "aparelho" : "aparelhos")")
-                }
-            }
-
-            infoCard(symbol: "plus.circle.fill", title: "ADICIONAR LICENÇA", subtitle: "Ative outra chave sem remover as licenças existentes") {
+            infoCard(symbol: "plus.circle.fill", title: "ADICIONAR LICENÇA", subtitle: "Inclua uma key sem remover as existentes") {
                 VStack(alignment: .leading, spacing: 12) {
                     SecureField("Cole ou digite a nova chave", text: $remoteIntegration.licenseKey)
                         .textInputAutocapitalization(.never)
@@ -1375,6 +1755,10 @@ struct ContentView: View {
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
                         .padding(12)
                         .background(DevWillTechPalette.raised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    Text("BASIC e PRO vencem separadamente. Keys novas do mesmo plano ficam junto às atuais; o prazo final vem do servidor.")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(DevWillTechPalette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
                     Button {
                         Task { await remoteIntegration.activateOrValidate(key: remoteIntegration.licenseKey) }
                     } label: {
@@ -1401,6 +1785,28 @@ struct ContentView: View {
                 .padding(.vertical, 14)
             }
 
+            infoCard(symbol: "checkmark.shield.fill", title: "LICENÇA E PLANO", subtitle: "Validade independente por plano") {
+                infoRow(symbol: "checkmark.shield.fill", title: "Vínculo", value: remoteIntegration.licensed ? "Ativa somente neste aparelho" : "Aguardando validação")
+                infoDivider
+                infoRow(symbol: "person.fill", title: "BASIC", value: planLicenseSummary(active: remoteIntegration.hasBasicLicense, expiresAt: remoteIntegration.basicLicenseExpiresAt))
+                infoDivider
+                TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                    infoRow(symbol: "timer", title: "Tempo BASIC", value: planLicenseRemaining(active: remoteIntegration.hasBasicLicense, expiresAt: remoteIntegration.basicLicenseExpiresAt, now: timeline.date), monospaced: true)
+                }
+                infoDivider
+                infoRow(symbol: "crown.fill", title: "PRO", value: planLicenseSummary(active: remoteIntegration.hasProLicense, expiresAt: remoteIntegration.proLicenseExpiresAt))
+                infoDivider
+                TimelineView(.periodic(from: .now, by: 1)) { timeline in
+                    infoRow(symbol: "timer", title: "Tempo PRO", value: planLicenseRemaining(active: remoteIntegration.hasProLicense, expiresAt: remoteIntegration.proLicenseExpiresAt, now: timeline.date), monospaced: true)
+                }
+                infoDivider
+                infoRow(symbol: "key.fill", title: "Token", value: remoteIntegration.maskedLicenseKey)
+                if let maxDevices = remoteIntegration.licenseMaxDevices {
+                    infoDivider
+                    infoRow(symbol: "iphone.gen3", title: "Limite de aparelhos", value: "\(maxDevices) \(maxDevices == 1 ? "aparelho" : "aparelhos")")
+                }
+            }
+
             infoCard(symbol: "iphone.gen3", title: "ESTE DISPOSITIVO", subtitle: "Identificação e última verificação") {
                 infoRow(symbol: "iphone", title: "Modelo", value: remoteIntegration.deviceModelName)
                 infoDivider
@@ -1413,25 +1819,31 @@ struct ContentView: View {
 
             iosCompatibilityInfo
 
-
-            Button {
-                showUnlinkConfirmation = true
-            } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "rectangle.portrait.and.arrow.right")
-                    Text("Desvincular dispositivo")
-                    Spacer()
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 10, weight: .semibold))
+            infoCard(symbol: "slider.horizontal.3", title: "EFEITOS E MÍDIA", subtitle: "Controles deste aparelho") {
+                VStack(spacing: 0) {
+                    infoPreferenceToggle(
+                        symbol: "waveform",
+                        title: "Som de abertura",
+                        subtitle: remoteIntegration.openingAudioURL == nil ? "Aguardando áudio do site" : "Em loop após o relógio",
+                        isOn: $openingSoundEnabled
+                    )
+                    infoDivider
+                    infoPreferenceToggle(
+                        symbol: "cloud.fill",
+                        title: "Nuvens animadas",
+                        subtitle: "Mostrar nuvens no app",
+                        isOn: $cloudsEnabled
+                    )
+                    infoDivider
+                    infoPreferenceToggle(
+                        symbol: "photo.stack.fill",
+                        title: "GIFs e ícones",
+                        subtitle: customVisualMediaEnabled ? "Ativos; desligar usa energia padrão" : "Ocultos; energia padrão em uso",
+                        isOn: $customVisualMediaEnabled
+                    )
                 }
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(DevWillTechPalette.soft)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 15)
-                .background(DevWillTechPalette.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(DevWillTechPalette.line, lineWidth: 1))
             }
-            .disabled(remoteIntegration.isLoading)
+
         }
     }
 
@@ -1461,6 +1873,29 @@ struct ContentView: View {
         .padding(.vertical, 14)
         .background(LinearGradient(colors: [DevWillTechPalette.surface, DevWillTechPalette.raised.opacity(0.72)], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 19, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(DevWillTechPalette.line, lineWidth: 1))
+    }
+
+    private func infoPreferenceToggle(symbol: String, title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(selectedVisualAccent)
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(DevWillTechPalette.white)
+                Text(subtitle)
+                    .font(.system(size: 10, weight: .regular))
+                    .foregroundStyle(DevWillTechPalette.muted)
+            }
+            Spacer(minLength: 4)
+            Toggle(title, isOn: isOn)
+                .labelsHidden()
+                .tint(selectedVisualAccent)
+                .accessibilityLabel(title)
+        }
+        .padding(.vertical, 9)
     }
 
     private var localTutorialSections: [(title: String, icon: String, body: [String])] {
@@ -1704,10 +2139,11 @@ struct ContentView: View {
                             }
                             .shadow(color: isActive && !reduceMotion ? cardAccent.opacity(0.36) : .clear, radius: 11)
                         PatchPreview(
-                            url: patch.previewImageURL,
-                            fallbackSymbol: patchIcon(for: patch),
+                            url: customVisualMediaEnabled ? patch.previewImageURL : nil,
+                            modelURL: customVisualMediaEnabled ? patch.previewModelURL : nil,
+                            fallbackSymbol: customVisualMediaEnabled ? patchIcon(for: patch) : "bolt.fill",
                             tint: cardAccent,
-                            isAnimating: isActive && isVisualPatch(patch) && !reduceMotion,
+                            isAnimating: customVisualMediaEnabled && isActive && isVisualPatch(patch) && !reduceMotion,
                             size: 40
                         )
                     }
@@ -1725,7 +2161,7 @@ struct ContentView: View {
                                 .accessibilityHidden(true)
                         }
                         if isAvailable {
-                            patchBadge(title: "Disponível", color: Color(red: 0.30, green: 0.78, blue: 0.49), symbol: "checkmark.circle.fill")
+                            patchBadge(title: "Seguro", color: Color(red: 0.30, green: 0.78, blue: 0.49), symbol: "checkmark.circle.fill")
                         } else if !isActive {
                             patchBadge(title: "Indisponível", color: DevWillTechPalette.muted, symbol: "lock.fill")
                         }
@@ -1843,8 +2279,8 @@ struct ContentView: View {
 
     private func requestToggle(_ patch: RemotePatch, enabled: Bool) {
         guard !enabled || ["ativo", "active"].contains(patch.status.lowercased()) else { return }
-        if enabled, remoteIntegration.permissionDenialMessage(for: patch) != nil {
-            remoteIntegration.errorMessage = nil
+        if enabled, let denial = remoteIntegration.permissionDenialMessage(for: patch) {
+            remoteIntegration.errorMessage = denial
             activeSheet = StoreSheet(content: .proActivation(patch))
             return
         }
@@ -1874,7 +2310,8 @@ struct ContentView: View {
                 patchName: patch.name,
                 isInjection: enabled,
                 isVisual: isVisualPatch(patch),
-                previewImageURL: patch.previewImageURL,
+                previewImageURL: customVisualMediaEnabled ? patch.previewImageURL : nil,
+                previewModelURL: customVisualMediaEnabled ? patch.previewModelURL : nil,
                 stage: enabled ? .checkingAccess : .checkingBackup
             )
         }
@@ -2013,6 +2450,18 @@ struct ContentView: View {
         .padding(18)
         .background(DevWillTechPalette.surface, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(DevWillTechPalette.line, lineWidth: 1))
+    }
+
+    private func planLicenseSummary(active: Bool, expiresAt: String?) -> String {
+        guard active else { return "Não ativa" }
+        guard let expiresAt, !expiresAt.isEmpty else { return "Ativa sem vencimento" }
+        return "Ativa até \(formattedDate(expiresAt))"
+    }
+
+    private func planLicenseRemaining(active: Bool, expiresAt: String?, now: Date) -> String {
+        guard active else { return "Não ativa" }
+        guard let expiresAt, !expiresAt.isEmpty else { return "Sem vencimento" }
+        return remainingLicenseTime(until: expiresAt, now: now)
     }
 
     private func formattedDate(_ raw: String?) -> String {
@@ -2210,6 +2659,7 @@ private struct PatchOperationPresentation: Identifiable {
     let isInjection: Bool
     let isVisual: Bool
     let previewImageURL: URL?
+    let previewModelURL: URL?
     var stage: RemotePatchToggleProgress
 
     var stages: [RemotePatchToggleProgress] {
@@ -2322,7 +2772,8 @@ private struct PatchOperationOverlay: View {
                     if operation.isVisual {
                         PatchPreview(
                             url: operation.previewImageURL,
-                            fallbackSymbol: "person.crop.circle.fill",
+                            modelURL: operation.previewModelURL,
+                            fallbackSymbol: operation.previewImageURL == nil && operation.previewModelURL == nil ? "bolt.fill" : "person.crop.circle.fill",
                             tint: accent,
                             isAnimating: operation.isInjection && !reduceMotion,
                             size: 68
@@ -2422,10 +2873,10 @@ private struct ProActivationSheet: View {
                 .frame(width: 66, height: 66)
                 .background(DevWillTechPalette.neon.opacity(0.12), in: Circle())
             VStack(spacing: 6) {
-                Text("Módulo bloqueado neste plano")
+                Text("Este módulo exige PRO")
                     .font(.system(size: 20, weight: .bold, design: .rounded))
                     .foregroundStyle(DevWillTechPalette.white)
-                Text("Este módulo aparece no catálogo, mas não está liberado pela sua Key atual. Adicione uma chave com a permissão necessária. A autorização será confirmada pelo servidor antes da ativação.")
+                Text("Adicione uma key PRO para liberar este módulo. Sua licença BASIC continua ativa para os recursos básicos.")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DevWillTechPalette.soft)
                     .multilineTextAlignment(.center)
@@ -2464,6 +2915,7 @@ private struct ProActivationSheet: View {
 
 private struct PatchDetailsSheet: View {
     let patch: RemotePatch
+    let showsCustomMedia: Bool
     let category: String
     let statusTitle: String
     let statusColor: Color
@@ -2497,10 +2949,11 @@ private struct PatchDetailsSheet: View {
                 Capsule().fill(DevWillTechPalette.muted.opacity(0.42)).frame(width: 38, height: 4).frame(maxWidth: .infinity).padding(.top, 9)
                 HStack(spacing: 13) {
                     PatchPreview(
-                        url: patch.previewImageURL,
-                        fallbackSymbol: previewSymbol,
+                        url: showsCustomMedia ? patch.previewImageURL : nil,
+                        modelURL: showsCustomMedia ? patch.previewModelURL : nil,
+                        fallbackSymbol: showsCustomMedia ? previewSymbol : "bolt.fill",
                         tint: DevWillTechPalette.accent,
-                        isAnimating: isActive && isVisualPatchForDetails,
+                        isAnimating: showsCustomMedia && isActive && isVisualPatchForDetails,
                         size: 54
                     )
                     VStack(alignment: .leading, spacing: 5) {
@@ -3147,33 +3600,29 @@ private struct FallingGoldenClouds: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     let tint: Color
+    let scale: CGFloat
+    let style: StoreCloudStyle
 
-    private let particles: [FallingGoldenCloudParticle] = (0..<22).map { index -> FallingGoldenCloudParticle in
-        let x = CGFloat((index * 37) % 100) / 100
-        let delay = Double((index * 13) % 80) / 10
-        let size = CGFloat(5 + (index % 4) * 2)
-        let drift = CGFloat((index % 5) - 2) * 13
-
-        return FallingGoldenCloudParticle(
-            x: x,
-            delay: delay,
-            size: size,
-            drift: drift
+    private let particles: [FallingGoldenCloudParticle] = (0..<20).map { index in
+        FallingGoldenCloudParticle(
+            x: CGFloat((index * 43) % 100) / 100,
+            delay: Double((index * 17) % 90) / 10,
+            size: CGFloat(13 + (index % 5) * 4),
+            drift: CGFloat((index % 7) - 3) * 15
         )
     }
 
     var body: some View {
         GeometryReader { proxy in
             TimelineView(
-                .animation(
-                    minimumInterval: 1.0 / 30.0,
-                    paused: reduceMotion || scenePhase != .active
-                )
+                .animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion || scenePhase != .active)
             ) { timeline in
                 FallingGoldenCloudCanvas(
                     elapsed: timeline.date.timeIntervalSinceReferenceDate,
                     particles: particles,
-                    tint: tint
+                    tint: tint,
+                    scale: scale,
+                    style: style
                 )
                 .frame(width: proxy.size.width, height: proxy.size.height)
             }
@@ -3186,33 +3635,62 @@ private struct FallingGoldenCloudCanvas: View {
     let elapsed: TimeInterval
     let particles: [FallingGoldenCloudParticle]
     let tint: Color
+    let scale: CGFloat
+    let style: StoreCloudStyle
 
     var body: some View {
         Canvas { context, size in
             for particle in particles {
-                let progress = (
-                    elapsed / 7.0 + particle.delay / 7.0
-                ).truncatingRemainder(dividingBy: 1)
-
+                let progress = (elapsed / 8.5 + particle.delay / 8.5).truncatingRemainder(dividingBy: 1)
                 let y = progress * size.height
-                let x = particle.x * size.width
-                    + sin(progress * .pi * 2) * particle.drift
-
-                let rect = CGRect(
-                    x: x,
-                    y: y,
-                    width: particle.size * 1.8,
-                    height: particle.size
+                let x = particle.x * size.width + sin(progress * .pi * 2) * particle.drift
+                let widthFactor: CGFloat
+                let heightFactor: CGFloat
+                let glowFactor: CGFloat
+                switch style {
+                case .nebula:
+                    widthFactor = 1.85; heightFactor = 1.05; glowFactor = 0.20
+                case .aurora:
+                    widthFactor = 3.00; heightFactor = 0.58; glowFactor = 0.12
+                case .ember:
+                    widthFactor = 1.55; heightFactor = 1.32; glowFactor = 0.10
+                }
+                let width = particle.size * scale * widthFactor
+                let height = particle.size * scale * heightFactor
+                let rect = CGRect(x: x, y: y, width: width, height: height)
+                let center = CGPoint(x: rect.midX, y: rect.midY)
+                var cloud = Path()
+                switch style {
+                case .nebula:
+                    cloud.addEllipse(in: CGRect(x: rect.minX, y: rect.minY + height * 0.24, width: width * 0.58, height: height * 0.72))
+                    cloud.addEllipse(in: CGRect(x: rect.minX + width * 0.22, y: rect.minY, width: width * 0.55, height: height))
+                    cloud.addEllipse(in: CGRect(x: rect.minX + width * 0.48, y: rect.minY + height * 0.20, width: width * 0.52, height: height * 0.76))
+                case .aurora:
+                    cloud.addEllipse(in: CGRect(x: rect.minX, y: rect.minY + height * 0.18, width: width, height: height * 0.70))
+                    cloud.addEllipse(in: CGRect(x: rect.minX + width * 0.16, y: rect.minY, width: width * 0.66, height: height))
+                case .ember:
+                    cloud.addEllipse(in: CGRect(x: rect.minX + width * 0.12, y: rect.minY + height * 0.2, width: width * 0.76, height: height * 0.72))
+                    cloud.addEllipse(in: CGRect(x: rect.minX + width * 0.28, y: rect.minY, width: width * 0.42, height: height))
+                }
+                let gradient = Gradient(colors: [Color.white.opacity(0.28), tint.opacity(0.78), tint.opacity(0.28), tint.opacity(0.02)])
+                let shading = GraphicsContext.Shading.radialGradient(
+                    gradient,
+                    center: center,
+                    startRadius: 0,
+                    endRadius: max(width, height) * 0.72
                 )
-                let cloud = Path(
-                    roundedRect: rect,
-                    cornerRadius: particle.size / 2
+                context.drawLayer { layer in
+                    layer.addFilter(.blur(radius: max(2, height * glowFactor)))
+                    layer.fill(cloud, with: shading)
+                }
+                let core = CGRect(x: center.x - width * 0.13, y: center.y - height * 0.12, width: width * 0.26, height: height * 0.24)
+                let highlight = GraphicsContext.Shading.radialGradient(
+                    Gradient(colors: [Color.white.opacity(style == .ember ? 0.30 : 0.17), tint.opacity(0)]),
+                    center: center,
+                    startRadius: 0,
+                    endRadius: max(width, height) * 0.24
                 )
-
-                context.fill(
-                    cloud,
-                    with: .color(tint.opacity(0.58))
-                )
+                context.fill(Path(ellipseIn: core), with: highlight)
             }
         }
     }

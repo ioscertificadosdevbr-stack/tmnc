@@ -4,12 +4,31 @@ import Foundation
 import Security
 import UIKit
 
+private func secureRemoteMediaURL(_ rawValue: String?) -> URL? {
+    guard let rawValue = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines), !rawValue.isEmpty else { return nil }
+    let baseURL = DevWillTechLicenseConfiguration.baseURL
+    let candidate: URL?
+    if rawValue.hasPrefix("/") && !rawValue.hasPrefix("//") {
+        candidate = URL(string: rawValue, relativeTo: baseURL)?.absoluteURL
+    } else {
+        candidate = URL(string: rawValue)
+    }
+    guard let url = candidate,
+          let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+          components.scheme?.lowercased() == "https",
+          components.host != nil,
+          components.user == nil,
+          components.password == nil else { return nil }
+    return url
+}
+
 struct RemotePatch: Codable, Identifiable {
     let id: String
     var name: String
     var category: String?
     var module: String?
     var previewImageURL: URL?
+    var previewModelURL: URL?
     var requiredTier: String?
     var premiumOnly: Bool
     var categorySortOrder: Int
@@ -23,7 +42,7 @@ struct RemotePatch: Codable, Identifiable {
     var sha256: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, category, categoryId, module, destinationModule, previewImageURL, previewImageUrl, thumbnailURL, thumbnailUrl, iconURL, iconUrl, requiredTier, minimumTier, tier, premiumOnly, premium, categorySortOrder, sortOrder, order, maxActivePatches, description, note, version, status, risk, activationPercent
+        case id, name, category, categoryId, module, destinationModule, previewImageURL, previewImageUrl, previewModelURL, previewModelUrl, thumbnailURL, thumbnailUrl, iconURL, iconUrl, requiredTier, minimumTier, tier, premiumOnly, premium, categorySortOrder, sortOrder, order, maxActivePatches, description, note, version, status, risk, activationPercent
         case downloadURL, fileURL, download, file, sha256
     }
 
@@ -33,6 +52,7 @@ struct RemotePatch: Codable, Identifiable {
         category: String? = nil,
         module: String? = nil,
         previewImageURL: URL? = nil,
+        previewModelURL: URL? = nil,
         requiredTier: String? = nil,
         premiumOnly: Bool = false,
         categorySortOrder: Int = Int.max,
@@ -50,6 +70,7 @@ struct RemotePatch: Codable, Identifiable {
         self.category = category
         self.module = module
         self.previewImageURL = previewImageURL
+        self.previewModelURL = previewModelURL
         self.requiredTier = requiredTier
         self.premiumOnly = premiumOnly
         self.categorySortOrder = categorySortOrder
@@ -86,13 +107,8 @@ struct RemotePatch: Codable, Identifiable {
             decodeString(.iconUrl)
         ]
         let rawPreviewURL: String? = previewURLValues.compactMap { $0 }.first
-        previewImageURL = rawPreviewURL.flatMap { rawValue -> URL? in
-            guard let url = URL(string: rawValue),
-                  url.scheme?.lowercased() == "https",
-                  url.user == nil,
-                  url.password == nil else { return Optional<URL>.none }
-            return url
-        }
+        previewImageURL = secureRemoteMediaURL(rawPreviewURL)
+        previewModelURL = secureRemoteMediaURL(decodeString(.previewModelURL) ?? decodeString(.previewModelUrl))
         requiredTier = (try? container.decode(String.self, forKey: .requiredTier))
             ?? (try? container.decode(String.self, forKey: .minimumTier))
             ?? (try? container.decode(String.self, forKey: .tier))
@@ -128,6 +144,7 @@ struct RemotePatch: Codable, Identifiable {
         try container.encodeIfPresent(category, forKey: .category)
         try container.encodeIfPresent(module, forKey: .module)
         try container.encodeIfPresent(previewImageURL, forKey: .previewImageURL)
+        try container.encodeIfPresent(previewModelURL, forKey: .previewModelURL)
         try container.encodeIfPresent(requiredTier, forKey: .requiredTier)
         try container.encode(premiumOnly, forKey: .premiumOnly)
         try container.encode(categorySortOrder, forKey: .categorySortOrder)
@@ -216,10 +233,11 @@ private struct LicenseBootstrapPayload: Decodable {
         let iconUrl: String?
         let bannerGifVersion: String?
         let iconVersion: String?
+        let openingAudioUrl: String?
         let appName: String?
 
         private enum CodingKeys: String, CodingKey {
-            case version, bannerGifUrl, iconUrl, bannerGifVersion, iconVersion, appName, name
+            case version, bannerGifUrl, iconUrl, bannerGifVersion, iconVersion, openingAudioUrl, opening_audio_url, appName, name
         }
 
         init(from decoder: Decoder) throws {
@@ -227,6 +245,8 @@ private struct LicenseBootstrapPayload: Decodable {
             version = try container.decode(Int.self, forKey: .version)
             bannerGifUrl = try container.decodeIfPresent(String.self, forKey: .bannerGifUrl)
             iconUrl = try container.decodeIfPresent(String.self, forKey: .iconUrl)
+            openingAudioUrl = (try? container.decodeIfPresent(String.self, forKey: .openingAudioUrl))
+                ?? (try? container.decodeIfPresent(String.self, forKey: .opening_audio_url)) ?? nil
             appName = (try? container.decode(String.self, forKey: .appName))
                 ?? (try? container.decode(String.self, forKey: .name))
             func versionValue(_ key: CodingKeys) -> String? {
@@ -328,12 +348,17 @@ final class RemoteIntegration: ObservableObject {
     @Published private(set) var lastCatalogSync: Date?
     @Published private(set) var licensePlanDays: Int?
     @Published private(set) var licenseExpiresAt: String?
+    @Published private(set) var basicLicenseExpiresAt: String?
+    @Published private(set) var proLicenseExpiresAt: String?
+    @Published private(set) var hasBasicLicense = false
+    @Published private(set) var hasProLicense = false
     @Published private(set) var licenseMaxDevices: Int?
     @Published private(set) var licenseTier = "basic"
     @Published private(set) var licenseErrorCode: String?
     @Published private(set) var hasServiceResponse = false
     @Published private(set) var bannerGifURL: URL?
     @Published private(set) var storeImageURL: URL?
+    @Published private(set) var openingAudioURL: URL?
     @Published private(set) var bannerGifVersion: String?
     @Published private(set) var storeImageVersion: String?
     @Published private(set) var storeName = "Tropa Master"
@@ -357,6 +382,7 @@ final class RemoteIntegration: ObservableObject {
     private let storeImageStorageKey = "devwilltech.remote.storeImageURL.v1"
     private let bannerGifVersionStorageKey = "devwilltech.remote.bannerGifVersion.v1"
     private let storeImageVersionStorageKey = "devwilltech.remote.storeImageVersion.v1"
+    private let openingAudioStorageKey = "devwilltech.remote.openingAudioURL.v1"
     private let storeNameStorageKey = "devwilltech.remote.storeName.v1"
     private let activePatchStorageKey = "com.devwilltech.store.active-patches.v1"
     private let catalogCacheStorageKey = "com.devwilltech.store.remote-catalog.v1"
@@ -478,6 +504,9 @@ final class RemoteIntegration: ObservableObject {
            cachedStoreImage.scheme?.lowercased() == "https" {
             storeImageURL = cachedStoreImage
         }
+        if let cachedAudio = secureRemoteMediaURL(UserDefaults.standard.string(forKey: openingAudioStorageKey)) {
+            openingAudioURL = cachedAudio
+        }
         storeImageVersion = UserDefaults.standard.string(forKey: storeImageVersionStorageKey)
         if let data = UserDefaults.standard.data(forKey: activePatchStorageKey),
            let records = try? JSONDecoder().decode([String: ActiveRemotePatchRecord].self, from: data) {
@@ -566,6 +595,10 @@ final class RemoteIntegration: ObservableObject {
         clearCachedAuthorizationTimestamp()
         licensePlanDays = nil
         licenseExpiresAt = nil
+        basicLicenseExpiresAt = nil
+        proLicenseExpiresAt = nil
+        hasBasicLicense = false
+        hasProLicense = false
         licenseMaxDevices = nil
         licenseTier = "basic"
         effectivePermissions = .denied
@@ -661,9 +694,11 @@ final class RemoteIntegration: ObservableObject {
         let data = try await licenseRequest("/api/mobile/bootstrap", body: body)
         guard let payload = try? JSONDecoder().decode(LicenseBootstrapPayload.self, from: data),
               payload.licenses.allSatisfy({
-                  ["BASIC", "PRO"].contains($0.plan) && $0.status == "active" && !$0.id.isEmpty
+                  ["BASIC", "PRO"].contains($0.plan)
+                      && ["active", "expired", "revoked", "disabled"].contains($0.status.lowercased())
+                      && !$0.id.isEmpty
               }),
-              (!payload.effectivePermissions.appAccess || !payload.licenses.isEmpty) else {
+              (!payload.effectivePermissions.appAccess || payload.licenses.contains(where: { $0.status.lowercased() == "active" })) else {
             throw RemoteError.malformed
         }
         return payload
@@ -688,11 +723,7 @@ final class RemoteIntegration: ObservableObject {
     }
 
     private func secureHTTPSURL(_ rawValue: String?) -> URL? {
-        guard let rawValue, let url = URL(string: rawValue),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              components.scheme?.lowercased() == "https", components.host != nil,
-              components.user == nil, components.password == nil else { return nil }
-        return url
+        secureRemoteMediaURL(rawValue)
     }
 
     private static func safePresentationName(_ rawValue: String?) -> String? {
@@ -703,15 +734,34 @@ final class RemoteIntegration: ObservableObject {
         return value
     }
 
+    private func latestLicenseExpiry(_ licenses: [LicenseBootstrapPayload.License]) -> String? {
+        let standardFormatter = ISO8601DateFormatter()
+        let fractionalFormatter = ISO8601DateFormatter()
+        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let candidates = licenses.compactMap { license -> (Date, String)? in
+            guard let raw = license.expiresAt else { return nil }
+            let date = standardFormatter.date(from: raw) ?? fractionalFormatter.date(from: raw)
+            return date.map { ($0, raw) }
+        }
+        return candidates.max(by: { $0.0 < $1.0 })?.1
+    }
+
     private func applyBootstrap(_ payload: LicenseBootstrapPayload) {
+        let activeLicenses = payload.licenses.filter { $0.status.lowercased() == "active" }
+        let basicLicenses = activeLicenses.filter { $0.plan == "BASIC" }
+        let proLicenses = activeLicenses.filter { $0.plan == "PRO" }
         effectivePermissions = payload.effectivePermissions
         licensed = payload.effectivePermissions.appAccess
         serviceAllowed = payload.effectivePermissions.appAccess
         hasServiceResponse = true
         licenseErrorCode = nil
-        licenseTier = payload.licenses.contains(where: { $0.plan == "PRO" }) ? "pro" : "basic"
-        licenseExpiresAt = payload.licenses.first(where: { $0.plan == "PRO" })?.expiresAt
-            ?? payload.licenses.first?.expiresAt
+        hasBasicLicense = !basicLicenses.isEmpty
+        hasProLicense = !proLicenses.isEmpty
+        basicLicenseExpiresAt = basicLicenses.contains(where: { $0.expiresAt == nil }) ? nil : latestLicenseExpiry(basicLicenses)
+        proLicenseExpiresAt = proLicenses.contains(where: { $0.expiresAt == nil }) ? nil : latestLicenseExpiry(proLicenses)
+        licenseTier = hasProLicense ? "pro" : "basic"
+        let currentLicenses = proLicenses + basicLicenses
+        licenseExpiresAt = currentLicenses.contains(where: { $0.expiresAt == nil }) ? nil : latestLicenseExpiry(currentLicenses)
         licenseMaxDevices = nil
         lastVerifiedAt = ISO8601DateFormatter().date(from: payload.checkedAt)
         globalStatus = licensed ? "ok" : "license_required"
@@ -735,6 +785,7 @@ final class RemoteIntegration: ObservableObject {
 
         bannerGifURL = secureHTTPSURL(payload.content.bannerGifUrl)
         storeImageURL = secureHTTPSURL(payload.content.iconUrl)
+        openingAudioURL = secureHTTPSURL(payload.content.openingAudioUrl)
         bannerGifVersion = payload.content.bannerGifVersion ?? String(payload.content.version)
         storeImageVersion = payload.content.iconVersion ?? String(payload.content.version)
         if let bannerGifURL { UserDefaults.standard.set(bannerGifURL.absoluteString, forKey: bannerGifStorageKey) }
@@ -747,11 +798,71 @@ final class RemoteIntegration: ObservableObject {
         }
         if let storeImageURL { UserDefaults.standard.set(storeImageURL.absoluteString, forKey: storeImageStorageKey) }
         else { UserDefaults.standard.removeObject(forKey: storeImageStorageKey) }
+        if let openingAudioURL { UserDefaults.standard.set(openingAudioURL.absoluteString, forKey: openingAudioStorageKey) }
+        else { UserDefaults.standard.removeObject(forKey: openingAudioStorageKey) }
         if let storeImageURL {
             UserDefaults.standard.set(storeImageVersion, forKey: storeImageVersionStorageKey)
         } else {
             storeImageVersion = nil
             UserDefaults.standard.removeObject(forKey: storeImageVersionStorageKey)
+        }
+    }
+
+    /// Sincroniza apenas conteúdo público da loja; não altera a resposta nem as permissões
+    /// do fluxo separado de validação de licença.
+    func refreshStoreContentFromSite() async {
+        guard !hwid.isEmpty else { return }
+        let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        var body: [String: Any] = ["deviceId": hwid, "appVersion": appVersion]
+        if let rawBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+           let build = Int(rawBuild), build >= 0 {
+            body["build"] = build
+        }
+        do {
+            let payload = try await send(
+                "/api/app/bootstrap",
+                method: "POST",
+                body: body,
+                includeMobileCredentials: false
+            )
+            let mediaVersion = payload["serverTime"] as? String ?? String(Date().timeIntervalSince1970)
+            func siteMediaURL(_ rawValue: Any?) -> URL? {
+                guard let url = secureHTTPSURL(rawValue as? String) else { return nil }
+                // Só acrescentar cache-buster a endpoints internos do próprio site;
+                // URLs HTTPS externas podem conter assinaturas que não devem mudar.
+                guard let siteBase = baseURL, url.host == siteBase.host, url.path.hasPrefix("/api/") else { return url }
+                guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+                var items = components.queryItems ?? []
+                items.removeAll { $0.name == "tm-store-version" }
+                items.append(URLQueryItem(name: "tm-store-version", value: mediaVersion))
+                components.queryItems = items
+                return components.url ?? url
+            }
+            if let branding = payload["branding"] as? [String: Any] {
+                if let name = Self.safePresentationName(branding["storeName"] as? String) {
+                    storeName = name
+                    UserDefaults.standard.set(name, forKey: storeNameStorageKey)
+                }
+                if branding.keys.contains("bannerGifUrl") {
+                    bannerGifURL = siteMediaURL(branding["bannerGifUrl"])
+                    if let bannerGifURL { UserDefaults.standard.set(bannerGifURL.absoluteString, forKey: bannerGifStorageKey) }
+                    else { UserDefaults.standard.removeObject(forKey: bannerGifStorageKey) }
+                }
+                if branding.keys.contains("storeImageUrl") {
+                    storeImageURL = siteMediaURL(branding["storeImageUrl"])
+                    if let storeImageURL { UserDefaults.standard.set(storeImageURL.absoluteString, forKey: storeImageStorageKey) }
+                    else { UserDefaults.standard.removeObject(forKey: storeImageStorageKey) }
+                }
+            }
+            if let content = payload["content"] as? [String: Any], content.keys.contains("openingAudioUrl") {
+                openingAudioURL = siteMediaURL(content["openingAudioUrl"])
+                if let openingAudioURL { UserDefaults.standard.set(openingAudioURL.absoluteString, forKey: openingAudioStorageKey) }
+                else { UserDefaults.standard.removeObject(forKey: openingAudioStorageKey) }
+            }
+        } catch {
+            // Conteúdo remoto é opcional: falha no endpoint público não pode bloquear
+            // a entrada no app, a licença nem a mídia anteriormente armazenada.
+            log("Store content bootstrap indisponível; mantendo mídia em cache.")
         }
     }
 
@@ -834,6 +945,11 @@ final class RemoteIntegration: ObservableObject {
         hasServiceResponse = false
         licenseErrorCode = nil
         licenseTier = "basic"
+        hasBasicLicense = false
+        hasProLicense = false
+        basicLicenseExpiresAt = nil
+        proLicenseExpiresAt = nil
+        licenseExpiresAt = nil
         clearCachedAuthorizationTimestamp()
         gateMessage = nil
     }
@@ -1571,12 +1687,14 @@ final class RemoteIntegration: ObservableObject {
         if patchRequiresPro(patch) {
             guard effectivePermissions.pro || effectivePermissions.proFiles
                     || effectivePermissions.lobby || effectivePermissions.allResources else {
-                return "Este recurso exige uma permissão PRO ativa no servidor."
+                if [patch.name, patch.category ?? "", patch.module ?? ""].joined(separator: " ").localizedCaseInsensitiveContains("lobby") {
+                    return "Plano BASIC: adicione uma chave PRO para ativar o Lobby."
+                }
+                return "Este recurso não está liberado no plano BASIC. Adicione uma chave PRO."
             }
         } else if patchRequiresActivation40(patch) {
-            guard effectivePermissions.activation40 || effectivePermissions.allResources || hasProAccess else {
-                return "A licença atual não inclui o método de ativação 40%."
-            }
+            // O método 40% faz parte do acesso normal BASIC; não exige chave adicional.
+            return nil
         } else if patchRequiresVisualMira(patch) {
             guard effectivePermissions.visualMira || effectivePermissions.allResources || hasProAccess else {
                 return "A licença atual não inclui os módulos Visual/Mira."
