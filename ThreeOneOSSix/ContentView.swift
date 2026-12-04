@@ -3614,13 +3614,29 @@ private struct FallingGoldenClouds: View {
     let scale: CGFloat
     let style: StoreCloudStyle
 
-    private let particles: [FallingGoldenCloudParticle] = (0..<20).map { index in
-        FallingGoldenCloudParticle(
-            x: CGFloat((index * 43) % 100) / 100,
-            delay: Double((index * 17) % 90) / 10,
-            size: CGFloat(13 + (index % 5) * 4),
-            drift: CGFloat((index % 7) - 3) * 15
-        )
+    private let particles: [FallingGoldenCloudParticle] = Self.makeParticles()
+
+    private static func makeParticles() -> [FallingGoldenCloudParticle] {
+        var result: [FallingGoldenCloudParticle] = []
+        result.reserveCapacity(20)
+
+        for index in 0..<20 {
+            let x: CGFloat = CGFloat((index * 43) % 100) / CGFloat(100)
+            let delay: Double = Double((index * 17) % 90) / 10.0
+            let size: CGFloat = CGFloat(13 + (index % 5) * 4)
+            let drift: CGFloat = CGFloat((index % 7) - 3) * CGFloat(15)
+
+            result.append(
+                FallingGoldenCloudParticle(
+                    x: x,
+                    delay: delay,
+                    size: size,
+                    drift: drift
+                )
+            )
+        }
+
+        return result
     }
 
     var body: some View {
