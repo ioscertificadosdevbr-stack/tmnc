@@ -508,6 +508,46 @@ private struct PremiumLobbyCategoryHeader: View {
     }
 }
 
+private enum StoreAccentTone: String, CaseIterable, Identifiable {
+    case gold
+    case red
+    case blue
+    case violet
+    case green
+    case cyan
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .gold: return "Ouro"
+        case .red: return "Vermelho"
+        case .blue: return "Azul"
+        case .violet: return "Violeta"
+        case .green: return "Verde"
+        case .cyan: return "Ciano"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .gold: return Color(red: 1.00, green: 0.77, blue: 0.08)
+        case .red: return Color(red: 0.94, green: 0.20, blue: 0.16)
+        case .blue: return Color(red: 0.24, green: 0.54, blue: 0.98)
+        case .violet: return Color(red: 0.64, green: 0.39, blue: 0.96)
+        case .green: return Color(red: 0.20, green: 0.74, blue: 0.47)
+        case .cyan: return Color(red: 0.16, green: 0.72, blue: 0.82)
+        }
+    }
+}
+
+private enum PremiumActivationVisuals {
+    static let gradient = LinearGradient(
+        colors: [Color(red: 0.91, green: 0.13, blue: 0.09), Color(red: 1.00, green: 0.48, blue: 0.06), Color(red: 1.00, green: 0.79, blue: 0.18)],
+        startPoint: .leading,
+        endPoint: .trailing
+    )
+    static let glow = Color(red: 1.00, green: 0.54, blue: 0.12)
+}
+
 private enum StoreTab: String, CaseIterable, Identifiable {
     case tutorial
     case mira
@@ -568,6 +608,7 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var remoteIntegration = RemoteIntegration.shared
     @AppStorage("devwilltech.appAppearance") private var appearanceMode = "dark"
+    @AppStorage("devwilltech.visualAccentTone") private var visualAccentToneID = StoreAccentTone.gold.rawValue
 
     @State private var selectedTab: StoreTab = .tutorial
     @State private var activeSheet: StoreSheet?
@@ -586,6 +627,11 @@ struct ContentView: View {
     @State private var showingVisualMediaImporter = false
     @State private var visualMediaImportRole: StoreVisualMediaRole = .banner
     @State private var visualMediaMessage: String?
+
+    private var selectedVisualAccentTone: StoreAccentTone {
+        StoreAccentTone(rawValue: visualAccentToneID) ?? .gold
+    }
+    private var selectedVisualAccent: Color { selectedVisualAccentTone.color }
 
     var body: some View {
         ZStack {
@@ -634,10 +680,16 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .transition(.opacity)
             }
+            if didOpenAccessFromClock {
+                FallingGoldenClouds(tint: selectedVisualAccent)
+                    .allowsHitTesting(false)
+                    .ignoresSafeArea()
+                    .zIndex(30)
+            }
         }
         .preferredColorScheme(appearanceMode == "light" ? .light : .dark)
         .modifier(RoundedFontDesignCompatibility())
-        .tint(DevWillTechDesign.gold)
+        .tint(selectedVisualAccent)
         .scrollContentBackground(.hidden)
         .toolbarBackground(DevWillTechDesign.background, for: .navigationBar)
         .toolbarColorScheme(appearanceMode == "light" ? .light : .dark, for: .navigationBar)
@@ -825,10 +877,7 @@ struct ContentView: View {
                                 )
                         )
                         .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.84), value: selectedTab)
-                        Text("DESENVOLVIDO POR EQUIPE MASTER")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .tracking(2.2)
-                            .foregroundStyle(DevWillTechPalette.muted.opacity(0.8))
+                        PremiumCreditsLabel()
                             .frame(maxWidth: .infinity)
                             .padding(.top, 8)
                             .padding(.bottom, 12)
@@ -1002,7 +1051,7 @@ struct ContentView: View {
                     emptyState(
                         symbol: "magnifyingglass",
                         title: "Nenhum resultado",
-                        message: "Nenhum arquivo ou skin da Mira corresponde à pesquisa."
+                        message: "Nenhum recurso da Mira corresponde à pesquisa."
                     )
                 } else if miraPatches.isEmpty && remoteIntegration.isSyncing {
                     VStack(spacing: 10) {
@@ -1063,17 +1112,18 @@ struct ContentView: View {
                     .font(.system(size: 11, weight: .medium, design: .rounded))
                     .foregroundStyle(DevWillTechPalette.soft)
             }
+            visualAccentSelector
             visualMediaSettings
-            Text("PESQUISAR VISUAIS")
+            Text("PESQUISAR")
                 .font(.system(size: 9, weight: .bold, design: .rounded))
                 .tracking(1.8)
                 .foregroundStyle(DevWillTechPalette.accentSecondary)
-            DevWillTechSearchField(text: $visualSearchText, prompt: "Pesquisar skin ou arquivo no Visual")
+            DevWillTechSearchField(text: $visualSearchText, prompt: "Pesquisar")
             if skinPatches.isEmpty {
                 emptyState(
                     symbol: visualSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "person.crop.square" : "magnifyingglass",
                     title: visualSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Nenhum visual disponível" : "Nenhum resultado",
-                    message: visualSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Seus módulos visuais aparecerão aqui." : "Nenhuma skin ou arquivo corresponde à pesquisa."
+                    message: visualSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Seus módulos visuais aparecerão aqui." : "Nenhum visual corresponde à pesquisa."
                 )
             } else {
                 DevWillTechSectionHeader(title: "MÓDULOS DISPONÍVEIS", count: skinPatches.count)
@@ -1092,6 +1142,60 @@ struct ContentView: View {
             importVisualMedia(result)
         }
 
+    }
+
+    private var visualAccentSelector: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("COR DE DESTAQUE")
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(1.6)
+                    .foregroundStyle(DevWillTechPalette.accentSecondary)
+                Spacer()
+                Text(selectedVisualAccentTone.title.uppercased())
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(0.8)
+                    .foregroundStyle(selectedVisualAccent)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(StoreAccentTone.allCases) { tone in
+                        let isSelected = selectedVisualAccentTone == tone
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                                visualAccentToneID = tone.rawValue
+                            }
+                        } label: {
+                            Circle()
+                                .fill(tone.color)
+                                .frame(width: 28, height: 28)
+                                .overlay(Circle().stroke(Color.white.opacity(isSelected ? 0.95 : 0.32), lineWidth: isSelected ? 1.8 : 0.8))
+                                .overlay {
+                                    if isSelected {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 11, weight: .black))
+                                            .foregroundStyle(Color.white)
+                                            .shadow(color: .black.opacity(0.4), radius: 2)
+                                    }
+                                }
+                                .padding(4)
+                                .background(tone.color.opacity(isSelected ? 0.17 : 0), in: Circle())
+                                .overlay(Circle().stroke(isSelected ? tone.color.opacity(0.8) : .clear, lineWidth: 1))
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cor de destaque: \(tone.title)")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(.vertical, 3)
+                .padding(.horizontal, 2)
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(DevWillTechPalette.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(DevWillTechPalette.line, lineWidth: 1))
     }
 
     private var visualMediaSettings: some View {
@@ -1579,6 +1683,7 @@ struct ContentView: View {
         let isActive = remoteIntegration.isPatchActive(patch.id)
         let normalizedStatus = patch.status.lowercased()
         let isAvailable = normalizedStatus == "ativo" || normalizedStatus == "active"
+        let cardAccent = isVisualPatch(patch) ? selectedVisualAccent : DevWillTechPalette.accent
         let actionState = patchActionStates[patch.id]
         let isBusy = remoteIntegration.isPatchBusy(patch.id) || actionState != nil
         let categoryConflict = remoteIntegration.activePatchConflict(for: patch)
@@ -1591,17 +1696,17 @@ struct ContentView: View {
                 HStack(alignment: .center, spacing: 9) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isActive ? DevWillTechPalette.accent.opacity(0.18) : DevWillTechPalette.raised)
+                            .fill(isActive ? cardAccent.opacity(0.18) : DevWillTechPalette.raised)
                             .frame(width: 40, height: 40)
                             .overlay {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(isActive ? DevWillTechPalette.accent.opacity(0.65) : .clear, lineWidth: 1)
+                                    .stroke(isActive ? cardAccent.opacity(0.72) : .clear, lineWidth: 1)
                             }
-                            .shadow(color: isActive && !reduceMotion ? DevWillTechPalette.accent.opacity(0.36) : .clear, radius: 11)
+                            .shadow(color: isActive && !reduceMotion ? cardAccent.opacity(0.36) : .clear, radius: 11)
                         PatchPreview(
                             url: patch.previewImageURL,
                             fallbackSymbol: patchIcon(for: patch),
-                            tint: DevWillTechPalette.accent,
+                            tint: cardAccent,
                             isAnimating: isActive && isVisualPatch(patch) && !reduceMotion,
                             size: 40
                         )
@@ -1619,39 +1724,24 @@ struct ContentView: View {
                                 .foregroundStyle(DevWillTechPalette.muted)
                                 .accessibilityHidden(true)
                         }
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 6) {
-                                patchBadge(title: statusTitle(for: patch), color: statusColor(for: patch), symbol: statusSymbol(for: patch))
-                                if let activationPercent = patch.activationPercent {
-                                    patchBadge(
-                                        title: "\(activationPercent)% ativação",
-                                        color: DevWillTechPalette.accent,
-                                        symbol: "bolt.fill"
-                                    )
-                                }
-                            }
-                            VStack(alignment: .leading, spacing: 5) {
-                                patchBadge(title: statusTitle(for: patch), color: statusColor(for: patch), symbol: statusSymbol(for: patch))
-                                if let activationPercent = patch.activationPercent {
-                                    patchBadge(
-                                        title: "\(activationPercent)% ativação",
-                                        color: DevWillTechPalette.accent,
-                                        symbol: "bolt.fill"
-                                    )
-                                }
-                            }
+                        if isAvailable {
+                            patchBadge(title: "Disponível", color: Color(red: 0.30, green: 0.78, blue: 0.49), symbol: "checkmark.circle.fill")
+                        } else if !isActive {
+                            patchBadge(title: "Indisponível", color: DevWillTechPalette.muted, symbol: "lock.fill")
                         }
                         if isActive {
-                            patchBadge(title: "Aplicado", color: DevWillTechPalette.accent, symbol: "checkmark.circle.fill")
+                            patchBadge(title: "Aplicado", color: cardAccent, symbol: "checkmark.circle.fill")
                         }
                         if isPremiumPatch(patch) {
                             Label("PREMIUM PRO", systemImage: "crown.fill")
                                 .font(.system(size: 9, weight: .heavy, design: .rounded))
-                                .foregroundStyle(DevWillTechPalette.neon)
+                                .foregroundStyle(PremiumActivationVisuals.gradient)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 4)
-                                .background(DevWillTechPalette.neon.opacity(0.12), in: Capsule())
-                                .overlay(Capsule().stroke(DevWillTechPalette.neon.opacity(0.30), lineWidth: 0.8))
+                                .background {
+                                    Capsule().fill(PremiumActivationVisuals.gradient.opacity(0.12))
+                                }
+                                .overlay(Capsule().stroke(PremiumActivationVisuals.gradient, lineWidth: 0.8))
                         }
                         if let categoryConflict, !isActive {
                             Label("Indisponível · desative \(categoryConflict)", systemImage: "lock.fill")
@@ -1660,8 +1750,8 @@ struct ContentView: View {
                                 .lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        if isPermissionLocked {
-                            Label(isPremiumPatch(patch) ? "Exclusivo PRO" : "Exige outra Key", systemImage: "lock.fill")
+                        if isPermissionLocked && !isPremiumPatch(patch) {
+                            Label("Exige outra Key", systemImage: "lock.fill")
                                 .font(.system(size: 9, weight: .bold, design: .rounded))
                                 .foregroundStyle(DevWillTechPalette.neon)
                                 .lineLimit(1)
@@ -1705,9 +1795,9 @@ struct ContentView: View {
         .devWillTechGlass(in: RoundedRectangle(cornerRadius: 19, style: .continuous), fallback: DevWillTechPalette.surface)
         .overlay {
             RoundedRectangle(cornerRadius: 19, style: .continuous)
-                .stroke(isActive ? DevWillTechPalette.accent.opacity(0.82) : DevWillTechPalette.line, lineWidth: isActive ? 1.5 : 1)
+                .stroke(isActive ? AnyShapeStyle(PremiumActivationVisuals.gradient) : AnyShapeStyle(DevWillTechPalette.line), lineWidth: isActive ? 1.5 : 1)
         }
-        .shadow(color: isActive && !reduceMotion ? DevWillTechPalette.accent.opacity(0.20) : .clear, radius: isActive ? 18 : 0, y: 2)
+        .shadow(color: isActive && !reduceMotion ? PremiumActivationVisuals.glow.opacity(0.20) : .clear, radius: isActive ? 18 : 0, y: 2)
         .opacity((!isAvailable && !isActive) ? 0.76 : 1)
         .animation(reduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.84), value: isActive)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isBusy)
@@ -2022,6 +2112,7 @@ private struct YouTubeEmbedView: UIViewRepresentable {
 
 private struct DevWillTechActivationToggleStyle: ToggleStyle {
     let symbol: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
         let inactiveGradient = LinearGradient(
@@ -2029,25 +2120,26 @@ private struct DevWillTechActivationToggleStyle: ToggleStyle {
             startPoint: .leading,
             endPoint: .trailing
         )
-        let activeGradient = LinearGradient(
-            colors: [Color(red: 1.00, green: 0.94, blue: 0.08), Color(red: 0.91, green: 1.00, blue: 0.00), Color(red: 0.80, green: 1.00, blue: 0.00)],
-            startPoint: .leading,
-            endPoint: .trailing
-        )
+        let activeGradient = PremiumActivationVisuals.gradient
         let glow = configuration.isOn
-            ? Color(red: 0.88, green: 1.00, blue: 0.00)
+            ? PremiumActivationVisuals.glow
             : Color(red: 1.00, green: 0.36, blue: 0.08)
         let gradient = configuration.isOn ? activeGradient : inactiveGradient
 
         return Button {
-            withAnimation(.spring(response: 0.18, dampingFraction: 0.78)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.78)) {
                 configuration.isOn.toggle()
             }
         } label: {
             ZStack {
                 Capsule()
                     .fill(Color.black.opacity(0.92))
-                    .overlay(Capsule().stroke(glow.opacity(0.38), lineWidth: 1.2))
+                    .overlay {
+                        Capsule().stroke(
+                            configuration.isOn ? AnyShapeStyle(PremiumActivationVisuals.gradient) : AnyShapeStyle(glow.opacity(0.38)),
+                            lineWidth: 1.2
+                        )
+                    }
                     .shadow(color: glow.opacity(0.48), radius: 10, y: 0)
                 Capsule()
                     .fill(gradient)
@@ -2060,7 +2152,11 @@ private struct DevWillTechActivationToggleStyle: ToggleStyle {
                     .overlay {
                         Image(systemName: symbol)
                             .font(.system(size: 10, weight: .black, design: .rounded))
-                            .foregroundStyle(configuration.isOn ? Color(red: 0.31, green: 0.39, blue: 0.00) : Color(red: 0.72, green: 0.20, blue: 0.03))
+                            .foregroundStyle(
+                                configuration.isOn
+                                    ? AnyShapeStyle(activeGradient)
+                                    : AnyShapeStyle(Color(red: 0.72, green: 0.20, blue: 0.03))
+                            )
                     }
                     .shadow(color: glow.opacity(0.72), radius: 6)
                     .offset(x: configuration.isOn ? 9 : -9)
@@ -2802,11 +2898,7 @@ private struct AccessStatusView: View {
                     .disabled(service.isLoading)
                 }
 
-
-                Text("DESENVOLVIDO POR EQUIPE MASTER")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .tracking(1.8)
-                    .foregroundStyle(DevWillTechPalette.muted.opacity(0.8))
+                PremiumCreditsLabel()
                     .frame(maxWidth: .infinity)
                     .padding(.top, 2)
                     .padding(.bottom, 24)
@@ -2824,8 +2916,6 @@ private struct DevWillTechKeyEntryView: View {
 
     var body: some View {
         ZStack {
-            FallingGoldenClouds()
-                .allowsHitTesting(false)
             ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 25) {
                 HStack(spacing: 13) {
@@ -2977,10 +3067,7 @@ private struct DevWillTechKeyEntryView: View {
                     .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(DevWillTechPalette.line, lineWidth: 1))
                 }
 
-                Text("DESENVOLVIDO POR EQUIPE MASTER")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .tracking(1.8)
-                    .foregroundStyle(DevWillTechPalette.muted.opacity(0.8))
+                PremiumCreditsLabel()
                     .frame(maxWidth: .infinity)
                     .padding(.top, 4)
                     .padding(.bottom, 24)
@@ -2989,6 +3076,63 @@ private struct DevWillTechKeyEntryView: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
+    }
+}
+
+private struct PremiumCreditsLabel: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shimmerActive = false
+    private let title = "DESENVOLVIDO POR EQUIPE MASTER"
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .tracking(1.8)
+            .foregroundStyle(
+                LinearGradient(
+                    colors: [Color(red: 1.00, green: 0.79, blue: 0.22), Color(red: 0.97, green: 0.37, blue: 0.18), Color(red: 1.00, green: 0.79, blue: 0.22)],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+            .overlay {
+                GeometryReader { geometry in
+                    if !reduceMotion {
+                        LinearGradient(
+                            colors: [.clear, Color.white.opacity(0.52), .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: max(36, geometry.size.width * 0.18))
+                        .rotationEffect(.degrees(14))
+                        .offset(x: shimmerActive ? geometry.size.width : -geometry.size.width)
+                        .mask {
+                            Text(title)
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .tracking(1.8)
+                        }
+                        .onAppear(perform: startShimmer)
+                    }
+                }
+                .clipped()
+                .allowsHitTesting(false)
+            }
+            .shadow(color: Color(red: 0.98, green: 0.48, blue: 0.14).opacity(0.24), radius: 5)
+            .onChange(of: reduceMotion) { shouldReduceMotion in
+                if shouldReduceMotion {
+                    shimmerActive = false
+                } else {
+                    startShimmer()
+                }
+            }
+    }
+
+    private func startShimmer() {
+        guard !reduceMotion else { return }
+        shimmerActive = false
+        withAnimation(.linear(duration: 1.35).delay(1.8).repeatForever(autoreverses: false)) {
+            shimmerActive = true
+        }
     }
 }
 
@@ -3001,6 +3145,8 @@ private struct FallingGoldenCloudParticle {
 
 private struct FallingGoldenClouds: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    let tint: Color
 
     private let particles: [FallingGoldenCloudParticle] = (0..<22).map { index -> FallingGoldenCloudParticle in
         let x = CGFloat((index * 37) % 100) / 100
@@ -3021,12 +3167,13 @@ private struct FallingGoldenClouds: View {
             TimelineView(
                 .animation(
                     minimumInterval: 1.0 / 30.0,
-                    paused: reduceMotion
+                    paused: reduceMotion || scenePhase != .active
                 )
             ) { timeline in
                 FallingGoldenCloudCanvas(
                     elapsed: timeline.date.timeIntervalSinceReferenceDate,
-                    particles: particles
+                    particles: particles,
+                    tint: tint
                 )
                 .frame(width: proxy.size.width, height: proxy.size.height)
             }
@@ -3038,6 +3185,7 @@ private struct FallingGoldenClouds: View {
 private struct FallingGoldenCloudCanvas: View {
     let elapsed: TimeInterval
     let particles: [FallingGoldenCloudParticle]
+    let tint: Color
 
     var body: some View {
         Canvas { context, size in
@@ -3063,7 +3211,7 @@ private struct FallingGoldenCloudCanvas: View {
 
                 context.fill(
                     cloud,
-                    with: .color(DevWillTechPalette.accent.opacity(0.22))
+                    with: .color(tint.opacity(0.58))
                 )
             }
         }

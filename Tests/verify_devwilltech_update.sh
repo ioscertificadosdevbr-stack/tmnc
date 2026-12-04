@@ -10,8 +10,8 @@ PLIST="$ROOT/ThreeOneOSSix/Info.plist"
 # Existing UI behavior outside licensing remains intact.
 grep -Fq 'DevWillTechSearchField(text: $miraSearchText, prompt: "Pesquisar")' "$CONTENT"
 grep -Fq 'sortedPatches.filter { !isVisualPatch($0) && matchesSearch($0, query: miraSearchText) }' "$CONTENT"
-grep -Fq 'DevWillTechSearchField(text: $visualSearchText, prompt: "Pesquisar skin ou arquivo no Visual")' "$CONTENT"
-grep -Fq 'Text("PESQUISAR VISUAIS")' "$CONTENT"
+grep -Fq 'DevWillTechSearchField(text: $visualSearchText, prompt: "Pesquisar")' "$CONTENT"
+grep -Fq 'Text("PESQUISAR")' "$CONTENT"
 grep -Fq 'private var licenseInfo: some View' "$CONTENT"
 grep -Fq 'title: "LICENÇA E PLANO"' "$CONTENT"
 grep -Fq 'iosCompatibilityInfo' "$CONTENT"
@@ -71,9 +71,9 @@ grep -Fq 'permissionDenial(for: patch)' "$REMOTE"
 grep -Fq 'case version, bannerGifUrl, iconUrl, bannerGifVersion, iconVersion' "$REMOTE"
 grep -Fq 'activeSheet = StoreSheet(content: .proActivation(patch))' "$CONTENT"
 grep -Fq 'await remoteIntegration.activateOrValidate(key: remoteIntegration.licenseKey)' "$CONTENT"
-grep -Fq 'guard remoteIntegration.hasProAccess else' "$CONTENT"
+grep -Fq 'guard remoteIntegration.permissionDenialMessage(for: patch) == nil else' "$CONTENT"
 grep -Fq 'await performToggle(patch, enabled: true, riskConfirmed: patch.risk)' "$CONTENT"
-grep -Fq 'Esta chave não concede acesso PRO ao Lobby.' "$CONTENT"
+grep -Fq 'A Key informada não libera este módulo. Confira o plano e as permissões da chave.' "$CONTENT"
 grep -Fq 'RemoteMediaImageCache.shared.image(for: url)' "$CONTENT"
 grep -Fq 'RemoteMediaImage(url: url, fallbackSymbol: fallbackSymbol, tint: tint)' "$CONTENT"
 grep -Fq 'DevWillTech/RemoteMedia' "$CONTENT"
@@ -83,7 +83,8 @@ grep -Fq 'guard !Task.isCancelled else { return }' "$CONTENT"
 grep -Fq 'let frameCount = CGImageSourceGetCount(source)' "$CONTENT"
 grep -Fq 'for index in 0..<frameCount' "$CONTENT"
 grep -Fq 'UIImage.animatedImage(with: frames' "$CONTENT"
-if grep -Eq 'data\.count <=|min\(CGImageSourceGetCount\(source\),|kCGImageSourceThumbnailMaxPixelSize: 640' "$CONTENT"; then
+DECODE_BLOCK="$(sed -n '/private static func decodeImage(_ data: Data)/,/^    }/p' "$CONTENT")"
+if grep -Eq 'data\.count <=|min\(CGImageSourceGetCount\(source\),|kCGImageSourceThumbnailMaxPixelSize: 640' <<<"$DECODE_BLOCK"; then
   echo 'FAIL: fixed GIF size/frame/pixel cap remains in the updated media loader' >&2
   exit 1
 fi

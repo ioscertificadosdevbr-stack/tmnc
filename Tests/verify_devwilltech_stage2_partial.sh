@@ -37,7 +37,7 @@ grep -Fq '"/api/mobile/licenses/activate"' "$REMOTE"
 grep -Fq '"/api/mobile/bootstrap"' "$REMOTE"
 grep -Fq 'kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly' "$REMOTE"
 grep -Fq 'activeSheet = StoreSheet(content: .proActivation(patch))' "$CONTENT"
-grep -Fq 'guard remoteIntegration.hasProAccess else' "$CONTENT"
+grep -Fq 'guard remoteIntegration.permissionDenialMessage(for: patch) == nil else' "$CONTENT"
 grep -Fq 'await performToggle(patch, enabled: true, riskConfirmed: patch.risk)' "$CONTENT"
 
 echo 'PASS: etapa 2 de mídia integrada e fluxo de licença/Lobby preservado; sem limites artificiais no decodificador.'

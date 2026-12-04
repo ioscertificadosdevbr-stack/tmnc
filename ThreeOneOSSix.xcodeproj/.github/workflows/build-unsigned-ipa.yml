@@ -1,0 +1,154 @@
+name: Build Tropa Master V5 — unsigned IPA
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tropa-master-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Validate and build iOS app
+    runs-on: macos-26-intel
+    env:
+      PROJECT_PATH: ThreeOneOSSix.xcodeproj
+      SCHEME: "3106"
+      APP_NAME: "3106"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode and validate project configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          echo "Selected developer directory: $(xcode-select -p)"
+          xcodebuild -showsdks
+          test -d "$PROJECT_PATH"
+          test -f "$PROJECT_PATH/project.pbxproj"
+          test -f "$PROJECT_PATH/xcshareddata/xcschemes/$SCHEME.xcscheme"
+
+          python3 - "$PROJECT_PATH/project.pbxproj" "ThreeOneOSSix/Info.plist" <<'PY'
+          import pathlib
+          import plistlib
+          import re
+          import sys
+
+          project_path, plist_path = map(pathlib.Path, sys.argv[1:])
+          project = project_path.read_text(encoding="utf-8")
+          info = plistlib.loads(plist_path.read_bytes())
+          targets = re.findall(r"IPHONEOS_DEPLOYMENT_TARGET = ([0-9.]+);", project)
+          if not targets or any(value != "16.0" for value in targets):
+              raise SystemExit(f"Expected all iOS deployment targets to be 16.0; found {targets}")
+          if str(info.get("MinimumOSVersion", "")) != "16.0":
+              raise SystemExit("Info.plist MinimumOSVersion must be 16.0")
+          if info.get("CFBundleIdentifier") != "com.tropamaster.app":
+              raise SystemExit(f"Unexpected bundle identifier: {info.get('CFBundleIdentifier')!r}")
+          print("V5 iOS target, minimum OS, and bundle identifier checks passed.")
+          PY
+
+          xcodebuild -list -json -project "$PROJECT_PATH" > "$RUNNER_TEMP/xcodebuild-list.json"
+          python3 - "$RUNNER_TEMP/xcodebuild-list.json" "$SCHEME" <<'PY'
+          import json
+          import pathlib
+          import sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          schemes = set((data.get("project") or {}).get("schemes") or [])
+          wanted = sys.argv[2]
+          if wanted not in schemes:
+              raise SystemExit(f"Scheme {wanted!r} not found; available schemes: {sorted(schemes)}")
+          print(f"Shared scheme found: {wanted}")
+          PY
+
+      - name: Parse Swift sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          find ThreeOneOSSix -type f -name '*.swift' -print0 | xargs -0 swiftc -frontend -parse
+
+      - name: Run V5 compile-contract and policy tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash Tests/verify_compile_contracts.sh
+          bash Tests/run_policy_tests.sh
+
+      - name: Build unsigned iOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_LOG="$RUNNER_TEMP/xcodebuild-build.log"
+          if ! xcodebuild \
+            -project "$PROJECT_PATH" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -resultBundlePath "$RUNNER_TEMP/TropaMaster.xcresult" \
+            -showBuildTimingSummary \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            build 2>&1 | tee "$BUILD_LOG"; then
+            echo "Xcode build failed. Relevant diagnostics:" >&2
+            grep -E 'error:|warning:|BUILD FAILED' "$BUILD_LOG" | tail -n 120 || true
+            if [[ -d "$RUNNER_TEMP/TropaMaster.xcresult" ]]; then
+              xcrun xcresulttool get build-results summary --path "$RUNNER_TEMP/TropaMaster.xcresult" || true
+            fi
+            exit 1
+          fi
+
+      - name: Package and verify unsigned IPA
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/${APP_NAME}.app"
+          [[ -d "$APP" ]] || { echo "Built app not found: $APP" >&2; exit 1; }
+          [[ -s "$APP/$APP_NAME" ]] || { echo "App executable missing or empty" >&2; exit 1; }
+
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          [[ "$BUNDLE_ID" == "com.tropamaster.app" ]] || { echo "Unexpected built bundle ID: $BUNDLE_ID" >&2; exit 1; }
+
+          IPA_NAME="Tropa-Master-${VERSION}-build-${BUILD}-unsigned.ipa"
+          STAGING="$RUNNER_TEMP/ipa-staging"
+          rm -rf "$STAGING"
+          mkdir -p "$STAGING/Payload"
+          ditto "$APP" "$STAGING/Payload/${APP_NAME}.app"
+          (cd "$STAGING" && /usr/bin/zip -qry "$GITHUB_WORKSPACE/$IPA_NAME" Payload)
+
+          /usr/bin/unzip -tq "$GITHUB_WORKSPACE/$IPA_NAME"
+          VERIFY="$RUNNER_TEMP/ipa-verification"
+          rm -rf "$VERIFY"
+          mkdir -p "$VERIFY"
+          /usr/bin/unzip -q "$GITHUB_WORKSPACE/$IPA_NAME" -d "$VERIFY"
+          PACKAGED_APP="$VERIFY/Payload/${APP_NAME}.app"
+          [[ -s "$PACKAGED_APP/$APP_NAME" ]] || { echo "IPA does not contain the app executable" >&2; exit 1; }
+          cmp -s "$APP/$APP_NAME" "$PACKAGED_APP/$APP_NAME" || { echo "IPA executable differs from build output" >&2; exit 1; }
+
+          shasum -a 256 "$GITHUB_WORKSPACE/$IPA_NAME" | tee "$GITHUB_WORKSPACE/${IPA_NAME}.sha256"
+          echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
+          echo "Created unsigned IPA: $IPA_NAME (version $VERSION, build $BUILD)"
+
+      - name: Upload IPA and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tropa-Master-V5-build-${{ github.run_number }}
+          path: |
+            Tropa-Master-*-unsigned.ipa
+            Tropa-Master-*-unsigned.ipa.sha256
+            ${{ runner.temp }}/TropaMaster.xcresult
+            ${{ runner.temp }}/xcodebuild-build.log
+          if-no-files-found: warn
+          retention-days: 14

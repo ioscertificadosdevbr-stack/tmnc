@@ -2,17 +2,38 @@ import CryptoKit
 import Darwin
 import Foundation
 
+func freeFireDataContainer() -> URL? {
+    let ids = ["com.dts.freefireth", "com.dts.freefiremax"]
+    guard let cls = NSClassFromString("LSApplicationWorkspace") as? NSObject.Type,
+          cls.responds(to: NSSelectorFromString("defaultWorkspace"))
+    else { return nil }
+
+    let wsUnmanaged = cls.perform(NSSelectorFromString("defaultWorkspace"))
+    let ws = wsUnmanaged?.takeUnretainedValue() as AnyObject
+
+    for id in ids {
+        let sel = NSSelectorFromString("applicationProxyForIdentifier:")
+        guard ws.responds(to: sel) else { continue }
+
+        let proxyUnmanaged = ws.perform(sel, with: id)
+        let proxy = proxyUnmanaged?.takeUnretainedValue() as AnyObject
+
+        guard proxy.responds(to: NSSelectorFromString("dataContainerURL")) else { continue }
+
+        let urlUnmanaged = proxy.perform(NSSelectorFromString("dataContainerURL"))
+        if let url = urlUnmanaged?.takeUnretainedValue() as? URL {
+            return url
+        }
+    }
+    return nil
+}
+
 struct PatchTransactionReceipt: Equatable, Identifiable {
     let id: UUID
     let projectID: UUID
     let journalURL: URL
 }
 
-
-/// Keeps a bounded set of already-verified original bytes in memory so that
-/// deactivation can start with atomic writes instead of disk reads. The cache
-/// is only an optimization: if it is absent (or evicted), restore verifies the
-/// persistent backup files exactly as before.
 private final class PatchRestorePayloadMemoryCache: @unchecked Sendable {
     static let shared = PatchRestorePayloadMemoryCache()
 
@@ -184,6 +205,16 @@ enum PatchTransaction {
 
         func resolvedRoot(for bundleID: String) throws -> URL {
             if let cached = roots[bundleID] { return cached }
+            
+            // --- INÍCIO DO PATCH FREE FIRE ---
+            if bundleID == "com.dts.freefireth" || bundleID == "com.dts.freefiremax" {
+                if let ffURL = freeFireDataContainer() {
+                    roots[bundleID] = ffURL
+                    return ffURL
+                }
+            }
+            // --- FIM DO PATCH FREE FIRE ---
+            
             let root = PatchPathValidator.canonicalFileURL(try containerResolver(bundleID))
             roots[bundleID] = root
             return root
@@ -286,10 +317,6 @@ enum PatchTransaction {
         }
         let records: [Record]
         do {
-            // Prepare each independent target's original backup and patch
-            // payload before touching any project files. Bounded parallel I/O
-            // reduces activation latency while preserving the all-backups-
-            // before-writes transaction guarantee.
             records = try parallelMap(resolvedRules) { resolved in
                 let existed = fileManager.fileExists(atPath: resolved.target.path)
                 let backupFilename = existed ? "\(resolved.rule.id.uuidString).original" : nil
@@ -342,10 +369,6 @@ enum PatchTransaction {
         }
 
         var targetGrants: [Int64] = []
-        // A mesma pasta costuma ser usada por vários arquivos do patch.
-        // Repetir a chamada nativa para cada alvo é caro e pode falhar de
-        // forma intermitente em dispositivos sob carga; uma concessão por
-        // caminho é suficiente durante toda a transação.
         var grantedPaths = Set(roots.values.map { $0.path })
         func grantParentAccess(for target: URL) {
             let parentPath = target.deletingLastPathComponent().path
@@ -359,8 +382,6 @@ enum PatchTransaction {
 
         do {
             for resolved in resolvedDirectories where !fileManager.fileExists(atPath: resolved.target.path) {
-                // The container-root grant is not always enough to create or
-                // write nested paths; ask for each target's own folder too.
                 grantParentAccess(for: resolved.target)
                 try fileManager.createDirectory(
                     at: resolved.target,
@@ -368,10 +389,6 @@ enum PatchTransaction {
                 )
             }
             if backupCenter == nil, beforeWrite == nil, resolvedRules.count > 1 {
-                // Remote activation uses direct atomic writes. Parent-folder
-                // access is granted once per unique path before the bounded
-                // worker pool starts, so independent targets can be written
-                // concurrently without racing the native access grants.
                 for resolved in resolvedRules {
                     grantParentAccess(for: resolved.target)
                 }
@@ -390,8 +407,6 @@ enum PatchTransaction {
                     return true
                 }
             } else {
-                // Keep deterministic write hooks and BackupCenter's verified
-                // writer on their original sequential path.
                 for (index, resolved) in resolvedRules.enumerated() {
                     try beforeWrite?(index)
                     grantParentAccess(for: resolved.target)
@@ -444,10 +459,6 @@ enum PatchTransaction {
         }
     }
 
-    /// Preloads a bounded amount of original backup data into memory after an
-    /// activation (or during idle startup recovery). Every cached payload is
-    /// SHA-256 checked against the journal before being trusted. Oversized
-    /// files remain on disk and continue through the normal verified path.
     @discardableResult
     static func prepareRestoreCache(
         receipt: PatchTransactionReceipt,
@@ -482,8 +493,6 @@ enum PatchTransaction {
                     continue
                 }
                 let data = try Data(contentsOf: backupURL, options: [.mappedIfSafe])
-                // Recheck the actual byte count after reading. Resource values
-                // are only a preflight hint and must not bypass memory bounds.
                 guard data.count <= perFileLimit,
                       totalBytes + data.count <= transactionLimit,
                       digest(data) == expectedDigest else {
@@ -579,13 +588,7 @@ enum PatchTransaction {
             )
 
             let restoreFiles = {
-                // Cada regra possui um destino exclusivo (validado na ativação).
-                // Portanto, cópias/restaurações de arquivos independentes podem
-                // ocorrer em paralelo, mantendo um limite conservador de I/O.
-                // O journal só muda para .restored depois que TODAS terminarem.
                 let restoreOrder = Array(resolved.reversed())
-                // Mantém o hook de progresso/falha determinístico e fora das
-                // workers; nenhuma escrita começa se o preflight do chamador falhar.
                 for index in restoreOrder.indices {
                     try beforeWrite?(index)
                 }
@@ -613,8 +616,6 @@ enum PatchTransaction {
                 journal.status = .restored
                 try writeJournal(journal, to: receipt.journalURL)
             }
-            // The journal remains applied until every restore and its final
-            // write complete, so a failed operation is recoverable on retry.
             if changes.isEmpty {
                 try restoreFiles()
             } else {
@@ -896,6 +897,16 @@ enum PatchTransaction {
                 }
                 continue
             }
+            
+            // --- INÍCIO DO PATCH FREE FIRE (RESTORE) ---
+            if bundleID == "com.dts.freefireth" || bundleID == "com.dts.freefiremax" {
+                if let ffURL = freeFireDataContainer() {
+                    roots[bundleID] = ffURL
+                    continue
+                }
+            }
+            // --- FIM DO PATCH FREE FIRE (RESTORE) ---
+            
             let root = PatchPathValidator.canonicalFileURL(try containerResolver(bundleID))
             guard containerFingerprint(root) == expectedFingerprint else {
                 throw PatchPackageError.restoreFailed
@@ -936,11 +947,6 @@ enum PatchTransaction {
                     throw PatchPackageError.restoreFailed
                 }
                 if trustedBackupData[record.ruleID] != nil {
-                    // This payload can only come from the private memory cache,
-                    // which verifies its SHA-256 before insertion. Do not hash
-                    // it again at click time; that work was moved to the idle
-                    // prewarm phase. The journal/transaction identity is still
-                    // checked above and the cache is keyed by transaction ID.
                 } else {
                     let backup = transactionDirectory.appendingPathComponent(backupFilename)
                     guard fileManager.fileExists(atPath: backup.path) else {
@@ -980,17 +986,11 @@ enum PatchTransaction {
         }.compactMap { $0 }
     }
 
-    /// Hashing independent patch targets is I/O-bound. A small bounded worker
-    /// pool shortens the pre-restore inspection without opening an unbounded
-    /// number of files for projects with many rules. This shared path is used
-    /// by both local and remote patch deactivation.
     private static func parallelMap<Input, Output>(
         _ inputs: [Input],
         transform: @escaping (Input) throws -> Output
     ) throws -> [Output] {
         guard !inputs.isEmpty else { return [] }
-        // A single-file patch is common; avoid dispatch/semaphore overhead
-        // when there is no independent work to run concurrently.
         if inputs.count == 1 { return [try transform(inputs[0])] }
         let lock = NSLock()
         let semaphore = DispatchSemaphore(value: min(4, inputs.count))

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CONTENT="$ROOT/ThreeOneOSSix/ContentView.swift"
+REMOTE="$ROOT/ThreeOneOSSix/helpers/RemoteIntegration.swift"
+CONFIG="$ROOT/ThreeOneOSSix/helpers/DevWillTechLicenseConfiguration.swift"
+PROJECT="$ROOT/ThreeOneOSSix.xcodeproj/project.pbxproj"
+PLIST="$ROOT/ThreeOneOSSix/Info.plist"
+
+# Existing UI behavior outside licensing remains intact.
+grep -Fq 'DevWillTechSearchField(text: $miraSearchText, prompt: "Pesquisar")' "$CONTENT"
+grep -Fq 'sortedPatches.filter { !isVisualPatch($0) && matchesSearch($0, query: miraSearchText) }' "$CONTENT"
+grep -Fq 'DevWillTechSearchField(text: $visualSearchText, prompt: "Pesquisar")' "$CONTENT"
+grep -Fq 'Text("PESQUISAR")' "$CONTENT"
+grep -Fq 'private var licenseInfo: some View' "$CONTENT"
+grep -Fq 'title: "LICENÇA E PLANO"' "$CONTENT"
+grep -Fq 'iosCompatibilityInfo' "$CONTENT"
+grep -Fq 'Desvincular dispositivo' "$CONTENT"
+if grep -Eq 'Comunidade no Discord|discordURL|DiscordGlyph|DiscordControllerShape|legacyAnnouncementsView|RemoteAnnouncement|Suporte e novidades|/api/mobile/announcements' "$CONTENT" "$REMOTE"; then
+  echo 'FAIL: suporte/novidades e seus links ainda existem no app' >&2
+  exit 1
+fi
+grep -Fq 'YouTubeEmbedView(url: youtubeURL)' "$CONTENT"
+if grep -Eq "ProLicenseSheet|proLicense|Validar licença PRO" "$CONTENT"; then echo "FAIL: old PRO activation UI remains" >&2; exit 1; fi
+
+# Official license API configuration and exact routes.
+grep -Fq 'static let isImplemented = true' "$CONFIG"
+grep -Fq 'https://devwill-wzlc7f5b.manus.space' "$CONFIG"
+grep -Fq '"/api/mobile/licenses/activate"' "$REMOTE"
+grep -Fq '"/api/mobile/bootstrap"' "$REMOTE"
+grep -Fq '"key": keyValue, "deviceId": hwid, "appVersion": appVersion' "$REMOTE"
+grep -Fq '"activationTokens": tokens' "$REMOTE"
+grep -Fq 'effectivePermissions.appAccess' "$REMOTE"
+grep -Fq 'effectivePermissions.proFiles' "$REMOTE"
+grep -Fq 'effectivePermissions.activation40' "$REMOTE"
+grep -Fq 'effectivePermissions.basicFiles' "$REMOTE"
+grep -Fq 'kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly' "$REMOTE"
+grep -Fq 'activationTokens.\(rawValue.lowercased())' "$CONFIG"
+grep -Fq 'var hasProAccess: Bool { effectivePermissions.hasProFeatures }' "$REMOTE"
+grep -Fq 'if patchRequiresActivation40(patch) || patchRequiresVisualMira(patch) { return false }' "$REMOTE"
+if grep -Fq 'licenseTier.lowercased()' "$REMOTE"; then echo 'FAIL: local licenseTier grants access' >&2; exit 1; fi
+
+# No legacy license endpoints are active; independent content APIs use the current configured host.
+if grep -Eq '/api/license/(activate|validate|status|unlink-device)|/api/app/bootstrap|func checkBootstrap|func isLicenseValid' "$REMOTE"; then
+  echo 'FAIL: legacy license integration reference remains in RemoteIntegration.swift' >&2
+  exit 1
+fi
+grep -Fq 'send("/api/mobile/catalog")' "$REMOTE"
+grep -Fq 'endpoint("/api/mobile/patches/\(patch.id)/file")' "$REMOTE"
+grep -Fq 'DEVWILLTECH_API_BASE_URL = "https://devwill-wzlc7f5b.manus.space"' "$PROJECT"
+if grep -Fq 'deleteKeychain(account: mobileTokenAccount)' "$REMOTE"; then echo 'FAIL: independent legacy API token is deleted by license migration' >&2; exit 1; fi
+
+# Authorization and permission checks guard package operations in the current V5 flow.
+# Catalog refresh explicitly bootstraps; patch activation checks the current authorized
+# session and module permissions before starting local/remote package retrieval.
+grep -Fq 'guard await refreshPatchAuthorization(), licensed, serviceAllowed else { return }' "$REMOTE"
+grep -Fq 'guard licensed, serviceAllowed else' "$REMOTE"
+grep -Fq 'if let denial = permissionDenial(for: candidatePatch)' "$REMOTE"
+grep -Fq 'if let denial = permissionDenial(for: patch)' "$REMOTE"
+grep -Fq 'if let embedded = await loadEmbeddedPackage(for: patch, expectedHash: expectedHash)' "$REMOTE"
+grep -Fq 'endpoint("/api/mobile/patches/\(patch.id)/file")' "$REMOTE"
+grep -Fq 'return false' "$REMOTE"
+grep -Fq 'try DevicePatchService.restore(' "$REMOTE"
+
+# Remote images feed the existing UI slots; the Info.plist still points only to the old API base setting.
+grep -Fq 'bannerGifURL = secureHTTPSURL(payload.content.bannerGifUrl)' "$REMOTE"
+grep -Fq 'storeImageURL = secureHTTPSURL(payload.content.iconUrl)' "$REMOTE"
+grep -Fq 'bannerGifVersion = payload.content.bannerGifVersion' "$REMOTE"
+grep -Fq 'storeImageVersion = payload.content.iconVersion' "$REMOTE"
+grep -Fq 'permissionDenial(for: patch)' "$REMOTE"
+grep -Fq 'case version, bannerGifUrl, iconUrl, bannerGifVersion, iconVersion' "$REMOTE"
+grep -Fq 'activeSheet = StoreSheet(content: .proActivation(patch))' "$CONTENT"
+grep -Fq 'await remoteIntegration.activateOrValidate(key: remoteIntegration.licenseKey)' "$CONTENT"
+grep -Fq 'guard remoteIntegration.permissionDenialMessage(for: patch) == nil else' "$CONTENT"
+grep -Fq 'await performToggle(patch, enabled: true, riskConfirmed: patch.risk)' "$CONTENT"
+grep -Fq 'A Key informada não libera este módulo. Confira o plano e as permissões da chave.' "$CONTENT"
+grep -Fq 'RemoteMediaImageCache.shared.image(for: url)' "$CONTENT"
+grep -Fq 'RemoteMediaImage(url: url, fallbackSymbol: fallbackSymbol, tint: tint)' "$CONTENT"
+grep -Fq 'DevWillTech/RemoteMedia' "$CONTENT"
+grep -Fq 'freshnessWindow: TimeInterval = 60 * 60' "$CONTENT"
+grep -Fq '.reloadRevalidatingCacheData' "$CONTENT"
+grep -Fq 'guard !Task.isCancelled else { return }' "$CONTENT"
+grep -Fq 'let frameCount = CGImageSourceGetCount(source)' "$CONTENT"
+grep -Fq 'for index in 0..<frameCount' "$CONTENT"
+grep -Fq 'UIImage.animatedImage(with: frames' "$CONTENT"
+DECODE_BLOCK="$(sed -n '/private static func decodeImage(_ data: Data)/,/^    }/p' "$CONTENT")"
+if grep -Eq 'data\.count <=|min\(CGImageSourceGetCount\(source\),|kCGImageSourceThumbnailMaxPixelSize: 640' <<<"$DECODE_BLOCK"; then
+  echo 'FAIL: fixed GIF size/frame/pixel cap remains in the updated media loader' >&2
+  exit 1
+fi
+grep -Fq '<key>DEVWILLTECH_API_BASE_URL</key>' "$PLIST"
+grep -Fq 'DevWillTechLicenseConfiguration.swift in Sources' "$PROJECT"
+grep -Fq '3110R201,' "$PROJECT"
+
+python3 - "$PLIST" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    plistlib.load(f)
+PY
+
+echo 'PASS: API activation/bootstrap, server permissions, secure tokens, pre-download revalidation, independent catalog host, remote media and patch restoration verified statically.'

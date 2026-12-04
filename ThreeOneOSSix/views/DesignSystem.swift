@@ -432,12 +432,26 @@ struct DevWillTechNavigationBar: View {
                             .fill(selection == item.id ? DevWillTechDesign.elevated : .clear)
                         if selection == item.id {
                             Capsule()
-                                .stroke(DevWillTechDesign.gold.opacity(0.64), lineWidth: 1)
-                                .shadow(color: DevWillTechDesign.gold.opacity(0.55), radius: pulsingItemID == item.id ? 10 : 4)
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [Color(red: 0.91, green: 0.16, blue: 0.10), DevWillTechDesign.gold],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    ),
+                                    lineWidth: 1.2
+                                )
+                                .shadow(color: DevWillTechDesign.gold.opacity(0.40), radius: pulsingItemID == item.id ? 9 : 4)
                         }
                         if pulsingItemID == item.id {
                             Capsule()
-                                .stroke(DevWillTechDesign.neon.opacity(0.82), lineWidth: 1.6)
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [Color(red: 0.96, green: 0.23, blue: 0.14).opacity(0.82), DevWillTechDesign.gold.opacity(0.9)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    ),
+                                    lineWidth: 1.6
+                                )
                                 .scaleEffect(1.06)
                                 .opacity(0.70)
                         }
