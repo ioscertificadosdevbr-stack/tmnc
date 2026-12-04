@@ -895,6 +895,69 @@ struct ContentView: View {
     }
 
     var body: some View {
+        contentRoot
+        .preferredColorScheme(appearanceMode == "light" ? .light : .dark)
+        .modifier(RoundedFontDesignCompatibility())
+        .tint(selectedVisualAccent)
+        .scrollContentBackground(.hidden)
+        .toolbarBackground(DevWillTechDesign.background, for: .navigationBar)
+        .toolbarColorScheme(appearanceMode == "light" ? .light : .dark, for: .navigationBar)
+        .task {
+            await remoteIntegration.restoreSavedSession()
+        }
+        .onChange(of: remoteIntegration.licensed) { isLicensed in
+            guard isLicensed else { return }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
+                selectedTab = .mira
+            }
+        }
+        .onChange(of: didOpenAccessFromClock) { isOpen in
+            if isOpen {
+                Task { await remoteIntegration.refreshStoreContentFromSite() }
+                if openingSoundEnabled { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
+            } else {
+                openingAudioPlayback.stop()
+            }
+        }
+        .onChange(of: openingSoundEnabled) { enabled in
+            if enabled && didOpenAccessFromClock { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
+            else if !enabled { openingAudioPlayback.stop() }
+        }
+        .onChange(of: remoteIntegration.openingAudioURL) { url in
+            if didOpenAccessFromClock && openingSoundEnabled { openingAudioPlayback.play(url) }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                if didOpenAccessFromClock && openingSoundEnabled { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
+            } else {
+                openingAudioPlayback.pause()
+            }
+        }
+        .onChange(of: bannerPhotoSelection) { item in
+            guard let item else { return }
+            Task { await importVisualPhoto(item, for: .banner) }
+        }
+        .onChange(of: iconPhotoSelection) { item in
+            guard let item else { return }
+            Task { await importVisualPhoto(item, for: .icon) }
+        }
+        .sheet(item: $activeSheet) { sheet in
+            activeSheetView(for: sheet)
+        }
+        .alert("Arquivos alterados", isPresented: $showRestoreConfirmation) {
+            Button("Cancelar", role: .cancel) { restorePatch = nil }
+            Button("Restaurar mesmo assim", role: .destructive) {
+                guard let patch = restorePatch else { return }
+                Task { await performToggle(patch, enabled: false, allowChangedTargets: true) }
+            }
+        } message: {
+            Text(restoreChangedPaths.prefix(5).joined(separator: "\n") + (restoreChangedPaths.count > 5 ? "\n…" : "") + "\n\nAlguns arquivos mudaram depois da aplicação. Restaurar substituirá essas alterações pelos backups originais.")
+        }
+    }
+
+
+    @ViewBuilder
+    private var contentRoot: some View {
         ZStack {
             DevWillTechScreenBackdrop()
             if didOpenAccessFromClock {
@@ -948,52 +1011,10 @@ struct ContentView: View {
                     .zIndex(30)
             }
         }
-        .preferredColorScheme(appearanceMode == "light" ? .light : .dark)
-        .modifier(RoundedFontDesignCompatibility())
-        .tint(selectedVisualAccent)
-        .scrollContentBackground(.hidden)
-        .toolbarBackground(DevWillTechDesign.background, for: .navigationBar)
-        .toolbarColorScheme(appearanceMode == "light" ? .light : .dark, for: .navigationBar)
-        .task {
-            await remoteIntegration.restoreSavedSession()
-        }
-        .onChange(of: remoteIntegration.licensed) { isLicensed in
-            guard isLicensed else { return }
-            withAnimation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.86)) {
-                selectedTab = .mira
-            }
-        }
-        .onChange(of: didOpenAccessFromClock) { isOpen in
-            if isOpen {
-                Task { await remoteIntegration.refreshStoreContentFromSite() }
-                if openingSoundEnabled { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
-            } else {
-                openingAudioPlayback.stop()
-            }
-        }
-        .onChange(of: openingSoundEnabled) { enabled in
-            if enabled && didOpenAccessFromClock { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
-            else if !enabled { openingAudioPlayback.stop() }
-        }
-        .onChange(of: remoteIntegration.openingAudioURL) { url in
-            if didOpenAccessFromClock && openingSoundEnabled { openingAudioPlayback.play(url) }
-        }
-        .onChange(of: scenePhase) { phase in
-            if phase == .active {
-                if didOpenAccessFromClock && openingSoundEnabled { openingAudioPlayback.play(remoteIntegration.openingAudioURL) }
-            } else {
-                openingAudioPlayback.pause()
-            }
-        }
-        .onChange(of: bannerPhotoSelection) { item in
-            guard let item else { return }
-            Task { await importVisualPhoto(item, for: .banner) }
-        }
-        .onChange(of: iconPhotoSelection) { item in
-            guard let item else { return }
-            Task { await importVisualPhoto(item, for: .icon) }
-        }
-        .sheet(item: $activeSheet) { sheet in
+    }
+
+    @ViewBuilder
+    private func activeSheetView(for sheet: StoreSheet) -> some View {
             switch sheet.content {
                 case let .confirmation(patch, enabled):
                     PatchConfirmationSheet(patch: patch, isInjection: enabled, onCancel: {
@@ -1063,16 +1084,6 @@ struct ContentView: View {
                 .presentationDragIndicator(.visible)
 
             }
-        }
-        .alert("Arquivos alterados", isPresented: $showRestoreConfirmation) {
-            Button("Cancelar", role: .cancel) { restorePatch = nil }
-            Button("Restaurar mesmo assim", role: .destructive) {
-                guard let patch = restorePatch else { return }
-                Task { await performToggle(patch, enabled: false, allowChangedTargets: true) }
-            }
-        } message: {
-            Text(restoreChangedPaths.prefix(5).joined(separator: "\n") + (restoreChangedPaths.count > 5 ? "\n…" : "") + "\n\nAlguns arquivos mudaram depois da aplicação. Restaurar substituirá essas alterações pelos backups originais.")
-        }
     }
 
     private var accessGateKind: AccessGateKind? {
@@ -1558,7 +1569,7 @@ struct ContentView: View {
                 .tracking(1.2)
                 .foregroundStyle(DevWillTechPalette.muted)
             HStack(spacing: 8) {
-                PhotosPicker(selection: $bannerPhotoSelection, matching: .images, preferredItemEncoding: .current) {
+                PhotosPicker(selection: $bannerPhotoSelection, matching: .images, preferredItemEncoding: .current, photoLibrary: .shared()) {
                     Label("Galeria", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -1584,7 +1595,7 @@ struct ContentView: View {
                 .tracking(1.2)
                 .foregroundStyle(DevWillTechPalette.muted)
             HStack(spacing: 8) {
-                PhotosPicker(selection: $iconPhotoSelection, matching: .images, preferredItemEncoding: .current) {
+                PhotosPicker(selection: $iconPhotoSelection, matching: .images, preferredItemEncoding: .current, photoLibrary: .shared()) {
                     Label("Galeria", systemImage: "photo.on.rectangle").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
