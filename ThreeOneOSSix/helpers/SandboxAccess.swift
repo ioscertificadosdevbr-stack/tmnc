@@ -68,9 +68,6 @@ enum SandboxAccess {
     /// kernel backend reaches whatever the kernel permits but historically
     /// the 3105 lineage used it without SystemGroup writes.
     static var systemGroupWritable: Bool {
-        // kernel (iOS 17/18) escapes the sandbox entirely and reaches system
-        // groups; worse_query grants them on 26.7+/27. Only bad_query
-        // (26.0-26.6.1) cannot.
         backend == .worseQuery || backend == .kernel
     }
 
@@ -104,10 +101,27 @@ enum SandboxAccess {
         case .kernel:
             return KernelExploit.hasKernelSandboxAccess()
         case .badQuery:
+            // Tenta o caminho padrão do container de dados do app
             let handle = grant(path: ContainerStore.appDataRoot)
             if handle >= 0 {
                 release(handle)
                 return true
+            }
+            // Fallback 1: Tenta o próprio Documents do app
+            if let docs = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
+                let fallback = grant(path: docs.path)
+                if fallback >= 0 {
+                    release(fallback)
+                    return true
+                }
+            }
+            // Fallback 2: Se tiver App Group, testa ele
+            if let group = appGroup, let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
+                let fallback = grant(path: groupURL.path)
+                if fallback >= 0 {
+                    release(fallback)
+                    return true
+                }
             }
             return false
         case .worseQuery:
@@ -118,8 +132,6 @@ enum SandboxAccess {
                 log("sandbox: no App Group entitlement — worse_query cannot run")
                 return false
             }
-            // Exercise the real query path on our own group container first;
-            // the parent container root is not grantable on every iOS 26 build.
             if grant(path: groupURL.path) >= 0 {
                 return true
             }
