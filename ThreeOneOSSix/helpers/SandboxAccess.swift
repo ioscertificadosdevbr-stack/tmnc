@@ -1,30 +1,10 @@
 import Foundation
 
-/// Central de compatibilidade de versões.
-enum ExploitSupportPolicy {
-    static func supportsKernelExploit(major: Int, minor: Int, patch: Int) -> Bool {
-        return (major == 17 || major == 18)
-    }
-
-    static func supportsBadQuery(major: Int, minor: Int, patch: Int) -> Bool {
-        // Cobre iOS 26.0 até 26.6.9
-        return major == 26 && (minor < 7)
-    }
-
-    static func supportsWorseQuery(major: Int, minor: Int, patch: Int) -> Bool {
-        // Cobre iOS 26.7 até iOS 27.x
-        if major == 26 && minor >= 7 { return true }
-        if major >= 27 { return true }
-        return false
-    }
-
-    static func isExperimental(major: Int, minor: Int) -> Bool {
-        // Força o uso do worseQuery em versões futuras (ex: iOS 28)
-        return major > 27
-    }
-}
-
 /// The container-access backend selected for the running OS.
+///
+/// - `kernel`: iOS 15–18 kernel exploit chain (unchanged from 3105).
+/// - `badQuery`: the original bad_query grant for iOS 26.0–26.6.9.
+/// - `worseQuery`: worse_query sandbox escape for iOS 26.7+ and 27.x.
 enum SandboxBackend: String {
     case kernel
     case badQuery
@@ -41,7 +21,8 @@ enum SandboxBackend: String {
     }
 }
 
-/// One place for every sandbox grant.
+/// One place for every sandbox grant. Callers keep treating the return value as
+/// an opaque `Int64` handle, so the rest of the app did not need to change.
 enum SandboxAccess {
     static var backend: SandboxBackend {
         let v = AppInfo.versionTuple
@@ -63,13 +44,17 @@ enum SandboxAccess {
     }
 
     static var hasAppGroup: Bool { appGroup != nil }
+
     static var needsWorseQuery: Bool { backend == .worseQuery }
 
     static var systemAreasReachable: Bool {
         switch backend {
-        case .kernel, .badQuery: return true
-        case .worseQuery: return AppInfo.versionTuple.major >= 27
-        case .unsupported: return false
+        case .kernel, .badQuery:
+            return true
+        case .worseQuery:
+            return AppInfo.versionTuple.major >= 27
+        case .unsupported:
+            return false
         }
     }
 
@@ -93,16 +78,21 @@ enum SandboxAccess {
         }
     }
 
+    /// A lightweight activation probe used by the UI. It verifies the App Group
+    /// exists for worse_query, and that the previous grant path is usable for
+    /// bad_query.
     static func probe() -> Bool {
         switch backend {
         case .kernel:
             return KernelExploit.hasKernelSandboxAccess()
         case .badQuery:
+            // Tenta o container de dados padrão
             let handle = grant(path: ContainerStore.appDataRoot)
             if handle >= 0 {
                 release(handle)
                 return true
             }
+            // Fallback 1: Tenta a pasta Documents do app
             if let docs = try? FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false) {
                 let fallback = grant(path: docs.path)
                 if fallback >= 0 {
@@ -110,6 +100,7 @@ enum SandboxAccess {
                     return true
                 }
             }
+            // Fallback 2: Tenta o App Group (se existir)
             if let group = appGroup, let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) {
                 let fallback = grant(path: groupURL.path)
                 if fallback >= 0 {
